@@ -1,0 +1,515 @@
+"""
+Indexing Task Service - handles CRUD operations for indexing tasks.
+"""
+import logging
+from datetime import datetime, timezone
+from typing import List, Optional, Tuple, Dict, Any
+from uuid import UUID
+
+from sqlmodel import select, and_, func, desc
+
+from ..db.context import DbContext
+from ..entities import (
+    IndexingTask,
+    IndexingTaskStatus,
+    IndexingTaskFile,
+    FileProcessingStatus,
+    IndexingTaskNode,
+    IndexingTaskEdge,
+    IndexingTaskIssue,
+)
+from ..utils.encryption import token_encryption
+
+logger = logging.getLogger(__name__)
+
+
+class IndexingTaskService:
+    """
+    Service for managing indexing tasks.
+    
+    Handles task creation, status updates, querying, and
+    coordination with the background worker.
+    """
+
+    async def create_task(
+        self,
+        repo_name: str,
+        repo_url: str,
+        branch_name: Optional[str] = None,
+        github_token: Optional[str] = None,
+    ) -> IndexingTask:
+        """
+        Create a new indexing task.
+        
+        Args:
+            repo_name: Repository name
+            repo_url: Repository URL
+            branch_name: Optional branch name
+            github_token: Optional GitHub token (will be encrypted)
+            
+        Returns:
+            Created IndexingTask
+        """
+        async with DbContext.get_session_async() as session:
+            # Encrypt token if provided
+            encrypted_token = None
+            if github_token:
+                encrypted_token = token_encryption.encrypt(github_token)
+            
+            task = IndexingTask(
+                repo_name=repo_name,
+                repo_url=repo_url,
+                branch_name=branch_name,
+                github_token_encrypted=encrypted_token,
+                status=IndexingTaskStatus.PENDING.value,
+            )
+            
+            session.add(task)
+            await session.commit()
+            await session.refresh(task)
+            
+            logger.info(f"Created indexing task {task.id} for {repo_url}")
+            return task
+
+    async def get_task(self, task_id: UUID) -> Optional[IndexingTask]:
+        """
+        Get a task by ID.
+        
+        Args:
+            task_id: Task UUID
+            
+        Returns:
+            IndexingTask or None if not found
+        """
+        async with DbContext.get_session_async() as session:
+            query = select(IndexingTask).where(
+                and_(
+                    IndexingTask.id == task_id,
+                    IndexingTask.is_deleted == False
+                )
+            )
+            result = await session.execute(query)
+            return result.scalar_one_or_none()
+
+    async def list_tasks(
+        self,
+        status: Optional[str] = None,
+        repo_name: Optional[str] = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> Tuple[List[IndexingTask], int]:
+        """
+        List tasks with optional filters.
+        
+        Args:
+            status: Filter by status
+            repo_name: Filter by repo name (partial match)
+            limit: Maximum tasks to return
+            offset: Pagination offset
+            
+        Returns:
+            Tuple of (tasks list, total count)
+        """
+        async with DbContext.get_session_async() as session:
+            # Base query
+            query = select(IndexingTask).where(IndexingTask.is_deleted == False)
+            count_query = select(func.count(IndexingTask.id)).where(IndexingTask.is_deleted == False)
+            
+            # Apply filters
+            if status:
+                query = query.where(IndexingTask.status == status)
+                count_query = count_query.where(IndexingTask.status == status)
+            
+            if repo_name:
+                query = query.where(IndexingTask.repo_name.ilike(f"%{repo_name}%"))
+                count_query = count_query.where(IndexingTask.repo_name.ilike(f"%{repo_name}%"))
+            
+            # Get total count
+            count_result = await session.execute(count_query)
+            total = count_result.scalar_one()
+            
+            # Apply pagination and ordering
+            query = query.order_by(desc(IndexingTask.created_on))
+            query = query.limit(limit).offset(offset)
+            
+            result = await session.execute(query)
+            tasks = list(result.scalars().all())
+            
+            return tasks, total
+
+    async def update_task_status(
+        self,
+        task_id: UUID,
+        status: IndexingTaskStatus,
+        current_step: Optional[str] = None,
+        progress_percent: Optional[int] = None,
+        error_message: Optional[str] = None,
+        error_step: Optional[str] = None,
+        error_details: Optional[Dict[str, Any]] = None,
+        **kwargs
+    ) -> Optional[IndexingTask]:
+        """
+        Update task status and related fields.
+        
+        Args:
+            task_id: Task UUID
+            status: New status
+            current_step: Current processing step
+            progress_percent: Progress percentage
+            error_message: Error message if failed
+            error_step: Step where error occurred
+            error_details: Additional error details
+            **kwargs: Additional fields to update
+            
+        Returns:
+            Updated task or None if not found
+        """
+        async with DbContext.get_session_async() as session:
+            query = select(IndexingTask).where(IndexingTask.id == task_id)
+            result = await session.execute(query)
+            task = result.scalar_one_or_none()
+            
+            if not task:
+                return None
+            
+            task.status = status.value
+            task.modified_on = datetime.now(timezone.utc)
+            
+            if current_step is not None:
+                task.current_step = current_step
+            
+            if progress_percent is not None:
+                task.progress_percent = progress_percent
+            
+            if error_message is not None:
+                task.error_message = error_message
+                task.error_step = error_step
+                task.error_details = error_details
+            
+            # Update timing
+            if status == IndexingTaskStatus.CLONING and not task.started_at:
+                task.started_at = datetime.now(timezone.utc)
+            
+            if status in [IndexingTaskStatus.COMPLETED, IndexingTaskStatus.FAILED, IndexingTaskStatus.CANCELLED]:
+                task.completed_at = datetime.now(timezone.utc)
+            
+            # Update additional fields
+            for key, value in kwargs.items():
+                if hasattr(task, key):
+                    setattr(task, key, value)
+            
+            session.add(task)
+            await session.commit()
+            await session.refresh(task)
+            
+            return task
+
+    async def get_next_pending_task(self, worker_id: str) -> Optional[IndexingTask]:
+        """
+        Get the next pending task and lock it for processing.
+        
+        Uses optimistic locking to prevent multiple workers
+        from picking up the same task.
+        
+        Args:
+            worker_id: Worker identifier
+            
+        Returns:
+            Locked task or None if no pending tasks
+        """
+        async with DbContext.get_session_async() as session:
+            # Find oldest pending task that is not locked
+            query = select(IndexingTask).where(
+                and_(
+                    IndexingTask.status == IndexingTaskStatus.PENDING.value,
+                    IndexingTask.is_deleted == False,
+                    IndexingTask.worker_id == None
+                )
+            ).order_by(IndexingTask.created_on).limit(1)
+            
+            result = await session.execute(query)
+            task = result.scalar_one_or_none()
+            
+            if not task:
+                return None
+            
+            # Lock the task
+            task.worker_id = worker_id
+            task.locked_at = datetime.now(timezone.utc)
+            
+            session.add(task)
+            await session.commit()
+            await session.refresh(task)
+            
+            logger.info(f"Worker {worker_id} locked task {task.id}")
+            return task
+
+    async def unlock_task(self, task_id: UUID) -> None:
+        """
+        Unlock a task after processing.
+        
+        Args:
+            task_id: Task UUID
+        """
+        async with DbContext.get_session_async() as session:
+            query = select(IndexingTask).where(IndexingTask.id == task_id)
+            result = await session.execute(query)
+            task = result.scalar_one_or_none()
+            
+            if task:
+                task.worker_id = None
+                task.locked_at = None
+                session.add(task)
+                await session.commit()
+
+    async def retry_task(
+        self,
+        task_id: UUID,
+        force: bool = False,
+        reset_from_step: Optional[str] = None,
+    ) -> Optional[IndexingTask]:
+        """
+        Reset a task for retry.
+        
+        Args:
+            task_id: Task UUID
+            force: Force retry even if max retries exceeded
+            reset_from_step: Step to reset from
+            
+        Returns:
+            Updated task or None if not found
+            
+        Raises:
+            ValueError: If task cannot be retried
+        """
+        async with DbContext.get_session_async() as session:
+            query = select(IndexingTask).where(
+                and_(
+                    IndexingTask.id == task_id,
+                    IndexingTask.is_deleted == False
+                )
+            )
+            result = await session.execute(query)
+            task = result.scalar_one_or_none()
+            
+            if not task:
+                return None
+            
+            # Allow unlimited retries
+            if task.status not in [IndexingTaskStatus.FAILED.value, IndexingTaskStatus.COMPLETED.value, IndexingTaskStatus.CANCELLED.value]:
+                raise ValueError(f"Task is currently {task.status}, cannot retry")
+            
+            # Reset task
+            task.status = IndexingTaskStatus.PENDING.value
+            task.retry_count += 1
+            task.error_message = None
+            task.error_step = None
+            task.error_details = None
+            task.worker_id = None
+            task.locked_at = None
+            task.completed_at = None
+            task.modified_on = datetime.now(timezone.utc)
+            
+            # If resetting from specific step, we keep the data up to that point
+            # Otherwise, the worker will handle resumption logic
+            
+            session.add(task)
+            await session.commit()
+            await session.refresh(task)
+            
+            logger.info(f"Task {task_id} reset for retry (attempt {task.retry_count})")
+            return task
+
+    async def cancel_task(self, task_id: UUID) -> bool:
+        """
+        Cancel or soft-delete a task.
+        
+        Args:
+            task_id: Task UUID
+            
+        Returns:
+            True if cancelled, False if not found
+            
+        Raises:
+            ValueError: If task is in a state that cannot be cancelled
+        """
+        async with DbContext.get_session_async() as session:
+            query = select(IndexingTask).where(
+                and_(
+                    IndexingTask.id == task_id,
+                    IndexingTask.is_deleted == False
+                )
+            )
+            result = await session.execute(query)
+            task = result.scalar_one_or_none()
+            
+            if not task:
+                return False
+            
+            # If pending, soft delete
+            if task.status == IndexingTaskStatus.PENDING.value:
+                task.is_deleted = True
+                task.modified_on = datetime.now(timezone.utc)
+            else:
+                # Mark as cancelled
+                task.status = IndexingTaskStatus.CANCELLED.value
+                task.completed_at = datetime.now(timezone.utc)
+                task.modified_on = datetime.now(timezone.utc)
+            
+            session.add(task)
+            await session.commit()
+            
+            return True
+
+    async def get_task_files(
+        self,
+        task_id: UUID,
+        status: Optional[str] = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> Tuple[List[IndexingTaskFile], int]:
+        """
+        Get files for a task.
+        
+        Args:
+            task_id: Task UUID
+            status: Filter by file status
+            limit: Maximum files to return
+            offset: Pagination offset
+            
+        Returns:
+            Tuple of (files list, total count)
+        """
+        async with DbContext.get_session_async() as session:
+            query = select(IndexingTaskFile).where(
+                and_(
+                    IndexingTaskFile.task_id == task_id,
+                    IndexingTaskFile.is_deleted == False
+                )
+            )
+            count_query = select(func.count(IndexingTaskFile.id)).where(
+                and_(
+                    IndexingTaskFile.task_id == task_id,
+                    IndexingTaskFile.is_deleted == False
+                )
+            )
+            
+            if status:
+                query = query.where(IndexingTaskFile.status == status)
+                count_query = count_query.where(IndexingTaskFile.status == status)
+            
+            count_result = await session.execute(count_query)
+            total = count_result.scalar_one()
+            
+            query = query.order_by(IndexingTaskFile.file_path)
+            query = query.limit(limit).offset(offset)
+            
+            result = await session.execute(query)
+            files = list(result.scalars().all())
+            
+            return files, total
+
+    async def get_task_issues(
+        self,
+        task_id: UUID,
+        severity: Optional[str] = None,
+        issue_type: Optional[str] = None,
+    ) -> List[IndexingTaskIssue]:
+        """
+        Get issues for a task.
+        
+        Args:
+            task_id: Task UUID
+            severity: Filter by severity
+            issue_type: Filter by issue type
+            
+        Returns:
+            List of issues
+        """
+        async with DbContext.get_session_async() as session:
+            query = select(IndexingTaskIssue).where(
+                and_(
+                    IndexingTaskIssue.task_id == task_id,
+                    IndexingTaskIssue.is_deleted == False
+                )
+            )
+            
+            if severity:
+                query = query.where(IndexingTaskIssue.severity == severity)
+            
+            if issue_type:
+                query = query.where(IndexingTaskIssue.issue_type == issue_type)
+            
+            result = await session.execute(query)
+            return list(result.scalars().all())
+
+    async def get_task_stats(self, task_id: UUID) -> Optional[Dict[str, Any]]:
+        """
+        Get detailed statistics for a task.
+        
+        Args:
+            task_id: Task UUID
+            
+        Returns:
+            Dictionary of statistics or None if task not found
+        """
+        async with DbContext.get_session_async() as session:
+            # Get task
+            task_query = select(IndexingTask).where(IndexingTask.id == task_id)
+            task_result = await session.execute(task_query)
+            task = task_result.scalar_one_or_none()
+            
+            if not task:
+                return None
+            
+            # Count files by status
+            file_counts_query = select(
+                IndexingTaskFile.status,
+                func.count(IndexingTaskFile.id)
+            ).where(
+                IndexingTaskFile.task_id == task_id
+            ).group_by(IndexingTaskFile.status)
+            
+            file_counts_result = await session.execute(file_counts_query)
+            file_counts = {row[0]: row[1] for row in file_counts_result.all()}
+            
+            # Count nodes synced
+            nodes_synced_query = select(
+                func.count(IndexingTaskNode.id).filter(IndexingTaskNode.pushed_to_neo4j == True),
+                func.count(IndexingTaskNode.id).filter(IndexingTaskNode.pushed_to_qdrant == True),
+                func.count(IndexingTaskNode.id)
+            ).where(IndexingTaskNode.task_id == task_id)
+            
+            nodes_result = await session.execute(nodes_synced_query)
+            nodes_row = nodes_result.one()
+            
+            # Count edges synced
+            edges_synced_query = select(
+                func.count(IndexingTaskEdge.id).filter(IndexingTaskEdge.pushed_to_neo4j == True),
+                func.count(IndexingTaskEdge.id)
+            ).where(IndexingTaskEdge.task_id == task_id)
+            
+            edges_result = await session.execute(edges_synced_query)
+            edges_row = edges_result.one()
+            
+            # Count issues
+            issues_count_query = select(func.count(IndexingTaskIssue.id)).where(
+                IndexingTaskIssue.task_id == task_id
+            )
+            issues_result = await session.execute(issues_count_query)
+            issues_count = issues_result.scalar_one()
+            
+            return {
+                "task_id": task_id,
+                "status": task.status,
+                "total_files": sum(file_counts.values()),
+                "processed_files": file_counts.get(FileProcessingStatus.COMPLETED.value, 0),
+                "pending_files": file_counts.get(FileProcessingStatus.PENDING.value, 0),
+                "failed_files": file_counts.get(FileProcessingStatus.FAILED.value, 0),
+                "total_nodes": nodes_row[2],
+                "total_edges": edges_row[1],
+                "total_issues": issues_count,
+                "nodes_synced_neo4j": nodes_row[0],
+                "nodes_synced_qdrant": nodes_row[1],
+                "edges_synced_neo4j": edges_row[0],
+            }

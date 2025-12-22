@@ -1,0 +1,30 @@
+[project]
+name = "taazaa-ai-indexer-svc"
+version = "0.1.0"
+description = "Code Repository Indexing Service for Taazaa AI Platform"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "aiofiles>=25.1.0",
+    "alembic>=1.17.2",
+    "asyncpg>=0.31.0",
+    "cowsay>=6.1",
+    "cryptography>=46.0.3",
+    "fastapi[standard]>=0.125.0",
+    "gitpython>=3.1.45",
+    "httpx>=0.28.1",
+    "neo4j>=6.0.3",
+    "orjson>=3.11.5",
+    "psycopg>=3.3.2",
+    "pydantic-settings>=2.12.0",
+    "python-dotenv>=1.2.1",
+    "qdrant-client>=1.16.2",
+    "sentence-transformers>=5.2.0",
+    "sqlmodel>=0.0.27",
+    "toml>=0.10.2",
+    "torch>=2.9.1",
+    "tqdm>=4.67.1",
+    "tree-sitter>=0.25.2",
+    "tree-sitter-language-pack>=0.13.0",
+    "tree-sitter-languages>=1.10.2",
+]

@@ -1,0 +1,102 @@
+"""
+Application settings using Pydantic Settings.
+"""
+from pathlib import Path
+from typing import Optional
+
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from .env_utils import EnvUtils
+
+
+class Settings(BaseSettings):
+    """
+    Application settings loaded from environment variables.
+    """
+    # Server Configuration
+    host: str = Field(alias="HOST", default="0.0.0.0")
+    port: int = Field(alias="PORT", default=8081, ge=1, le=65535)
+    workers: int = Field(alias="WORKERS", default=1, ge=1)
+
+    # CORS
+    cors_allowed_origins: str = Field(alias="CORS_ALLOWED_ORIGINS", default="*")
+
+    # PostgreSQL Database
+    database_url: str = Field(alias="DATABASE_URL")
+    database_schema: str = Field(alias="DATABASE_SCHEMA", default="public")
+
+    # Neo4j Configuration
+    neo4j_uri: str = Field(alias="NEO4J_URI", default="bolt://localhost:7687")
+    neo4j_user: str = Field(alias="NEO4J_USER", default="neo4j")
+    neo4j_password: str = Field(alias="NEO4J_PASSWORD", default="password")
+    neo4j_database: str = Field(alias="NEO4J_DATABASE", default="neo4j")
+
+    # Qdrant Configuration
+    qdrant_host: str = Field(alias="QDRANT_HOST", default="localhost")
+    qdrant_port: int = Field(alias="QDRANT_PORT", default=6333)
+    qdrant_collection_name: str = Field(alias="QDRANT_COLLECTION_NAME", default="code_embeddings")
+
+    # Embedding Configuration
+    embedding_model: str = Field(alias="EMBEDDING_MODEL", default="sentence-transformers/all-MiniLM-L6-v2")
+    embedding_dimension: int = Field(alias="EMBEDDING_DIMENSION", default=384)
+
+    # Worker Configuration
+    worker_poll_interval_seconds: int = Field(alias="WORKER_POLL_INTERVAL_SECONDS", default=5, ge=1)
+    worker_enabled: bool = Field(alias="WORKER_ENABLED", default=True)
+
+    # Performance Configuration
+    thread_pool_max_workers: int = Field(alias="THREAD_POOL_MAX_WORKERS", default=8, ge=1, le=32)
+    db_batch_size: int = Field(alias="DB_BATCH_SIZE", default=1000, ge=100, le=10000)
+    neo4j_batch_size: int = Field(alias="NEO4J_BATCH_SIZE", default=1000, ge=100, le=10000)
+    qdrant_batch_size: int = Field(alias="QDRANT_BATCH_SIZE", default=100, ge=10, le=1000)
+
+    # Git Clone Configuration
+    git_clone_temp_dir: str = Field(alias="GIT_CLONE_TEMP_DIR", default="/tmp/indexer_repos")
+    git_clone_timeout_seconds: int = Field(alias="GIT_CLONE_TIMEOUT_SECONDS", default=300, ge=30)
+
+    # Token Encryption
+    token_encryption_key: Optional[str] = Field(alias="TOKEN_ENCRYPTION_KEY", default=None)
+
+    # Logging
+    log_level: str = Field(alias="LOG_LEVEL", default="INFO")
+
+    @field_validator('database_url')
+    @classmethod
+    def validate_database_url(cls, v: str) -> str:
+        if not v:
+            raise ValueError('DATABASE_URL cannot be empty')
+        if not v.startswith(('postgresql://', 'postgresql+psycopg://', 'postgresql+asyncpg://')):
+            raise ValueError('DATABASE_URL must be a valid PostgreSQL connection string')
+        return v
+
+    @field_validator('neo4j_uri')
+    @classmethod
+    def validate_neo4j_uri(cls, v: str) -> str:
+        if not v:
+            raise ValueError('NEO4J_URI cannot be empty')
+        if not v.startswith(('bolt://', 'bolt+s://', 'neo4j://', 'neo4j+s://')):
+            raise ValueError('NEO4J_URI must be a valid Neo4j connection URI')
+        return v
+
+    @property
+    def git_clone_path(self) -> Path:
+        """Get the git clone temp directory as a Path object."""
+        path = Path(self.git_clone_temp_dir)
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @property
+    def cors_origins(self) -> list[str]:
+        """Parse CORS origins from comma-separated string."""
+        if self.cors_allowed_origins == "*":
+            return ["*"]
+        return [origin.strip() for origin in self.cors_allowed_origins.split(",") if origin.strip()]
+
+    model_config = SettingsConfigDict(
+        env_file=EnvUtils.get_env_file_path(),
+        extra="allow"
+    )
+
+
+settings = Settings()

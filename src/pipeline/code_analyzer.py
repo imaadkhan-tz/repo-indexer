@@ -1,0 +1,466 @@
+"""
+Code analyzer for parsing source files using the language system.
+
+This module orchestrates language-specific analyzers to parse code
+and build the knowledge graph with cross-file reference resolution.
+"""
+
+import asyncio
+import hashlib
+import logging
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from tqdm import tqdm
+
+from ..core.models import NodeInfo, Edge, ContentNode, VectorNode, Issue, NodeKind, EdgeType
+from ..core.utils import read_file_content, sha1_text
+from ..graph import GraphBuilder
+from ..languages import AnalyzerFactory, DetectorFactory, get_registry
+
+logger = logging.getLogger(__name__)
+
+# Directories to skip during file discovery
+SKIP_DIRECTORIES = {
+    "__pycache__",
+    "node_modules",
+    ".git",
+    ".svn",
+    ".hg",
+    "venv",
+    ".venv",
+    "env",
+    ".env",
+    "dist",
+    "build",
+    "target",
+    ".idea",
+    ".vscode",
+    "coverage",
+    ".nyc_output",
+    ".pytest_cache",
+    ".mypy_cache",
+    "egg-info",
+    ".eggs",
+    ".tox",
+    "htmlcov",
+}
+
+
+class CodeAnalyzer:
+    """
+    Orchestrates code analysis using language-specific analyzers.
+    
+    This class provides:
+    - File discovery across multiple languages
+    - Two-pass analysis for cross-file reference resolution
+    - Integration with the GraphBuilder for symbol table management
+    """
+
+    def __init__(self, embedder: Any = None):
+        """
+        Initialize the code analyzer.
+        
+        Args:
+            embedder: Optional embedder for generating vector embeddings
+        """
+        self._embedder = embedder
+        self._registry = get_registry()
+
+    async def discover_files(
+        self,
+        repo_path: Path,
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+        """
+        Discover source files in a repository.
+        
+        Args:
+            repo_path: Path to the repository
+            
+        Returns:
+            Tuple of (file_info_list, language_counts)
+        """
+        files = []
+        language_counts = {}
+
+        loop = asyncio.get_event_loop()
+
+        def scan_files():
+            # Get all supported extensions
+            for language in self._registry.get_supported_languages():
+                extensions = self._registry.get_extensions_for_language(language)
+
+                for ext in extensions:
+                    for file_path in repo_path.rglob(f"*{ext}"):
+                        # Skip directories we don't want
+                        if any(skip in file_path.parts for skip in SKIP_DIRECTORIES):
+                            continue
+
+                        try:
+                            stat = file_path.stat()
+                            relative_path = str(file_path.relative_to(repo_path))
+
+                            # Calculate file hash
+                            content = file_path.read_bytes()
+                            file_hash = hashlib.sha256(content).hexdigest()
+
+                            files.append({
+                                "path": relative_path,
+                                "absolute_path": str(file_path),
+                                "language": language,
+                                "size": stat.st_size,
+                                "hash": file_hash,
+                            })
+
+                            language_counts[language] = language_counts.get(language, 0) + 1
+
+                        except Exception as e:
+                            logger.warning(f"Failed to process file {file_path}: {e}")
+
+            return files, language_counts
+
+        return await loop.run_in_executor(None, scan_files)
+
+    async def analyze_repository(
+        self,
+        repo_path: Path,
+        files: List[Dict[str, Any]],
+        detect_issues: bool = False,
+        repo_namespace: Optional[str] = None,
+    ) -> GraphBuilder:
+        """
+        Analyze a repository using two-pass approach.
+        
+        Pass 1: Build symbol table by analyzing all files
+        Pass 2: Resolve cross-file references using global symbol table
+        
+        Args:
+            repo_path: Path to the repository root
+            files: List of file info dictionaries from discover_files
+            detect_issues: Whether to run issue detection
+            repo_namespace: Optional namespace for the repository
+            
+        Returns:
+            GraphBuilder with complete analysis results
+        """
+        namespace = repo_namespace or str(repo_path)
+        builder = GraphBuilder(repo_namespace=namespace)
+        
+        # Create REPOSITORY root node (like poc-ref)
+        self._add_repository_node(builder, repo_path, namespace)
+
+        # Group files by language
+        files_by_language: Dict[str, List[Dict]] = {}
+        for file_info in files:
+            lang = file_info["language"]
+            if lang not in files_by_language:
+                files_by_language[lang] = []
+            files_by_language[lang].append(file_info)
+
+        # Pass 1: Build symbol table
+        logger.info("Pass 1: Building global symbol table...")
+        for language, lang_files in files_by_language.items():
+            await self._analyze_language_files(
+                repo_path=repo_path,
+                files=lang_files,
+                language=language,
+                builder=builder,
+                detect_issues=detect_issues,
+                pass_number=1
+            )
+
+        logger.info(f"Pass 1 complete: {builder.get_symbol_table_size()} symbols in global table")
+
+        # Clean up orphaned placeholders
+        builder.cleanup_orphaned_placeholders()
+
+        logger.info(f"Analysis complete: {builder.metrics.total_files} files processed")
+        return builder
+    
+    def _add_repository_node(
+        self,
+        builder: GraphBuilder,
+        repo_path: Path,
+        repo_namespace: str,
+    ) -> None:
+        """
+        Add a REPOSITORY root node to the graph.
+        
+        Creates a top-level repository node that serves as the root
+        of the code graph.
+        
+        Args:
+            builder: Graph builder to add the node to
+            repo_path: Path to the repository
+            repo_namespace: Repository namespace/URL
+        """
+        repo_name = repo_path.name
+        repo_url = repo_namespace
+        
+        # Create repository node
+        repo_id = sha1_text(f"REPOSITORY|{repo_url}")
+        repo_node = NodeInfo(
+            id=repo_id,
+            kind=NodeKind.REPOSITORY,
+            qname=repo_url,
+            name=repo_name,
+            file="",
+            language="",
+            hash="",
+            metadata={
+                "repo_url": repo_url,
+                "repo_path": str(repo_path),
+            }
+        )
+        
+        # Add to graph
+        nodes = {repo_id: repo_node}
+        edges = []
+        contents = []
+        vectors = []
+        issues = []
+        
+        builder.add_analysis(nodes, edges, contents, vectors, issues)
+        logger.info(f"Added repository node: {repo_name}")
+
+    async def _analyze_language_files(
+        self,
+        repo_path: Path,
+        files: List[Dict[str, Any]],
+        language: str,
+        builder: GraphBuilder,
+        detect_issues: bool,
+        pass_number: int,
+    ) -> None:
+        """
+        Analyze files of a specific language.
+        
+        Args:
+            repo_path: Repository root path
+            files: List of file info dicts for this language
+            language: Language name
+            builder: GraphBuilder for collecting results
+            detect_issues: Whether to detect issues
+            pass_number: Which pass we're on (1 or 2)
+        """
+        logger.info(f"Analyzing {len(files)} {language} files (pass {pass_number})...")
+        
+        # Get detectors for this language
+        detectors = []
+        if detect_issues:
+            detectors = DetectorFactory.get_detectors_for_language(language)
+            logger.debug(f"Using {len(detectors)} detectors for {language}")
+        
+        # Get repository node ID for CONTAINS edges
+        repo_id = sha1_text(f"REPOSITORY|{builder.repo_namespace}")
+        
+        # Process files in parallel using thread pool
+        def analyze_single_file(file_info):
+            try:
+                file_path = Path(file_info["absolute_path"])
+                source = read_file_content(file_path)
+
+                if source is None:
+                    return None
+
+                # Create analyzer using factory with detectors
+                analyzer = AnalyzerFactory.create_for_file(
+                    repo_root=repo_path,
+                    file_path=file_path,
+                    source=source,
+                    detect_issues=detect_issues,
+                    issue_detectors=detectors,
+                )
+
+                if analyzer is None:
+                    return None
+
+                # Set global symbol table for cross-file resolution
+                if hasattr(analyzer, 'set_global_symbol_table'):
+                    analyzer.set_global_symbol_table(builder.global_symbol_table)
+
+                # Run analysis
+                nodes, edges, contents, vectors, issues = analyzer.analyze(
+                    embedder=self._embedder
+                )
+                
+                # Create CONTAINS edge from REPOSITORY to FILE node
+                for node_id, node in nodes.items():
+                    if node.kind == NodeKind.FILE:
+                        contains_edge = Edge(
+                            src_id=repo_id,
+                            dst_id=node_id,
+                            edge_type=EdgeType.CONTAINS,
+                            properties={}
+                        )
+                        edges.append(contains_edge)
+                        break
+                
+                return (nodes, edges, contents, vectors, issues)
+            except Exception as e:
+                logger.error(f"Error analyzing {file_info.get('path', 'unknown')}: {e}")
+                return None
+        
+        # Use thread pool for parallel file processing
+        from ..utils.settings import settings
+        max_workers = min(settings.thread_pool_max_workers, len(files))
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = {executor.submit(analyze_single_file, f): f for f in files}
+            
+            for future in tqdm(
+                as_completed(futures),
+                total=len(files),
+                desc=f"Pass {pass_number}: {language}",
+                unit="file"
+            ):
+                result = future.result()
+                if result:
+                    nodes, edges, contents, vectors, issues = result
+                    # Add results to graph (thread-safe)
+                    builder.add_analysis(nodes, edges, contents, vectors, issues)
+
+    async def analyze_single_file(
+        self,
+        repo_path: Path,
+        file_path: Path,
+        builder: GraphBuilder,
+        detect_issues: bool = False,
+    ) -> Tuple[
+        Dict[str, NodeInfo],
+        List[Edge],
+        List[ContentNode],
+        List[VectorNode],
+        List[Issue]
+    ]:
+        """
+        Analyze a single file.
+        
+        Args:
+            repo_path: Repository root path
+            file_path: Path to the file
+            builder: GraphBuilder with existing symbol table
+            detect_issues: Whether to detect issues
+            
+        Returns:
+            Tuple of (nodes, edges, contents, vectors, issues)
+        """
+        source = read_file_content(file_path)
+        if source is None:
+            return {}, [], [], [], []
+
+        analyzer = AnalyzerFactory.create_for_file(
+            repo_root=repo_path,
+            file_path=file_path,
+            source=source,
+            detect_issues=detect_issues,
+        )
+
+        if analyzer is None:
+            return {}, [], [], [], []
+
+        if hasattr(analyzer, 'set_global_symbol_table'):
+            analyzer.set_global_symbol_table(builder.global_symbol_table)
+
+        return analyzer.analyze(embedder=self._embedder)
+
+    def get_supported_languages(self) -> List[str]:
+        """Get list of supported programming languages."""
+        return self._registry.get_supported_languages()
+
+    def is_file_supported(self, file_path: Path) -> bool:
+        """Check if a file type is supported for analysis."""
+        return AnalyzerFactory.is_file_supported(file_path)
+    
+    async def parse_file(
+        self,
+        file_path: Path,
+        language: str,
+        repo_namespace: Optional[str] = None,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """
+        Parse a single file and return results in dict format for database persistence.
+        
+        Note: This is a simplified single-file parse. For proper cross-file resolution,
+        use analyze_repository() with two-pass analysis.
+        
+        Args:
+            file_path: Path to the file
+            language: Programming language
+            repo_namespace: Repository namespace
+            
+        Returns:
+            Tuple of (nodes_list, edges_list, issues_list) as dictionaries
+        """
+        try:
+            # Read file content
+            source = read_file_content(file_path)
+            if source is None:
+                return [], [], []
+            
+            # Create analyzer
+            analyzer = AnalyzerFactory.create_for_file(
+                repo_root=file_path.parent,  # Use parent as repo root for now
+                file_path=file_path,
+                source=source,
+                detect_issues=True,
+            )
+            
+            if analyzer is None:
+                return [], [], []
+            
+            # Analyze without global symbol table (single file mode)
+            nodes_dict, edges_list, contents, vectors, issues_list = analyzer.analyze(
+                embedder=self._embedder
+            )
+            
+            # Convert to database format
+            # Match each node with its corresponding content node for embedding text
+            content_map = {c.owner_id: c for c in contents}
+            vector_map = {v.owner_id: v for v in vectors}
+            
+            nodes_list = []
+            for node_id, node_info in nodes_dict.items():
+                content = content_map.get(node_id)
+                vector = vector_map.get(node_id)
+                
+                nodes_list.append({
+                    "id": node_info.id,
+                    "type": node_info.kind.value,
+                    "name": node_info.name,
+                    "qualified_name": node_info.qname,
+                    "file_path": node_info.file,
+                    "start_line": node_info.span.start_line if node_info.span else None,
+                    "end_line": node_info.span.end_line if node_info.span else None,
+                    "code_snippet": node_info.metadata.get("code_snippet"),
+                    "docstring": node_info.metadata.get("docstring"),
+                    "language": language,
+                    "properties": node_info.metadata,
+                    "embedding": vector.embedding if vector else None,
+                    "embedding_text": content.text_for_embedding if content else None,
+                })
+            
+            edges_db = []
+            for edge in edges_list:
+                edges_db.append({
+                    "source": edge.src_id,
+                    "target": edge.dst_id,
+                    "type": edge.edge_type.value,
+                    "properties": edge.properties,
+                })
+            
+            issues_db = []
+            for issue in issues_list:
+                issues_db.append({
+                    "type": issue.category.value,
+                    "severity": issue.severity.value,
+                    "message": issue.message,
+                    "file_path": issue.file,
+                    "line_number": issue.span.start_line if issue.span else None,
+                    "code_snippet": issue.metadata.get("code_snippet"),
+                })
+            
+            return nodes_list, edges_db, issues_db
+            
+        except Exception as e:
+            logger.error(f"Failed to parse file {file_path}: {e}", exc_info=True)
+            return [], [], []

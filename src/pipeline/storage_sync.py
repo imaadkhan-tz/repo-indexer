@@ -5,9 +5,7 @@ Handles batched syncing of nodes, edges, and embeddings
 from PostgreSQL to the target storage systems.
 """
 import asyncio
-import hashlib
 import logging
-import re
 from typing import List, Optional
 from uuid import UUID, uuid5, NAMESPACE_DNS
 from tqdm import tqdm
@@ -50,17 +48,20 @@ class Neo4jSync:
     async def sync_nodes(
         self,
         task_id: UUID,
-        repo_namespace: str,
+        repo_namespace: Optional[str] = None,
         batch_size: int = 500,
     ) -> int:
         """
         Sync nodes to Neo4j.
-        
+
+        Data is isolated by task_id (primary key for isolation).
+        repo_namespace is stored as metadata for reference.
+
         Args:
-            task_id: Task UUID
-            repo_namespace: Repository namespace
+            task_id: Task UUID (used for data isolation)
+            repo_namespace: Repository namespace (stored as metadata)
             batch_size: Number of nodes per batch
-            
+
         Returns:
             Number of nodes synced
         """
@@ -96,7 +97,7 @@ class Neo4jSync:
                     
                     # Push to Neo4j
                     try:
-                        await self._push_nodes_batch(nodes, repo_namespace)
+                        await self._push_nodes_batch(nodes, task_id, repo_namespace)
                         
                         # Mark as synced
                         for node in nodes:
@@ -118,14 +119,16 @@ class Neo4jSync:
     async def _push_nodes_batch(
         self,
         nodes: List[IndexingTaskNode],
-        repo_namespace: str,
+        task_id: UUID,
+        repo_namespace: Optional[str] = None,
     ) -> None:
         """Push a batch of nodes to Neo4j using UNWIND for better performance."""
         loop = asyncio.get_event_loop()
-        
+        task_id_str = str(task_id)
+
         def do_push():
             driver = self._get_driver()
-            
+
             with driver.session(database=settings.neo4j_database) as session:
                 # Prepare all nodes data
                 nodes_data = []
@@ -138,7 +141,8 @@ class Neo4jSync:
                         "start_line": node.start_line,
                         "end_line": node.end_line,
                         "language": node.language,
-                        "repo_namespace": repo_namespace,
+                        "task_id": task_id_str,  # Primary isolation key
+                        "repo_namespace": repo_namespace,  # Metadata for reference
                         "node_type": node.node_type,
                     }
                     
@@ -293,44 +297,45 @@ class Neo4jSync:
         
         await loop.run_in_executor(None, do_push)
     
-    async def clear_namespace(self, repo_namespace: str) -> int:
+    async def clear_task_data(self, task_id: UUID) -> int:
         """
-        Clear all existing nodes and edges for a repository namespace.
-        
-        This prevents duplicate data when re-indexing the same repository.
-        
+        Clear all existing nodes and edges for a specific indexing task.
+
+        This prevents duplicate data when re-indexing.
+
         Args:
-            repo_namespace: Repository identifier (usually repo URL)
-            
+            task_id: Task UUID (primary isolation key)
+
         Returns:
             Number of nodes deleted
         """
         loop = asyncio.get_event_loop()
-        
+        task_id_str = str(task_id)
+
         def do_clear():
             driver = self._get_driver()
-            
+
             with driver.session(database=settings.neo4j_database) as session:
                 # Count existing nodes
                 count_result = session.run(
-                    "MATCH (n {repo_namespace: $namespace}) RETURN count(n) as count",
-                    {"namespace": repo_namespace}
+                    "MATCH (n {task_id: $task_id}) RETURN count(n) as count",
+                    {"task_id": task_id_str}
                 )
                 result_record = count_result.single()
                 node_count = result_record["count"] if result_record else 0
-                
+
                 if node_count > 0:
-                    # Delete all nodes with namespace (DETACH DELETE removes edges too)
+                    # Delete all nodes with task_id (DETACH DELETE removes edges too)
                     session.run(
-                        "MATCH (n {repo_namespace: $namespace}) DETACH DELETE n",
-                        {"namespace": repo_namespace}
+                        "MATCH (n {task_id: $task_id}) DETACH DELETE n",
+                        {"task_id": task_id_str}
                     )
-                    logger.info(f"Cleared {node_count} Neo4j nodes for {repo_namespace}")
+                    logger.info(f"Cleared {node_count} Neo4j nodes for task {task_id}")
                     return node_count
                 else:
-                    logger.info(f"No existing Neo4j nodes for {repo_namespace}")
+                    logger.info(f"No existing Neo4j nodes for task {task_id}")
                     return 0
-        
+
         return await loop.run_in_executor(None, do_clear)
     
     def close(self):
@@ -371,24 +376,12 @@ class QdrantSync:
         base = (settings.qdrant_collection_name or "code_embeddings").strip()
         return base or "code_embeddings"
 
-    def _sanitize_repo_namespace(self, repo_namespace: Optional[str]) -> str:
-        """Convert repo namespace/URL into a collection-safe slug."""
-        if not repo_namespace:
-            return ""
-
-        sanitized = repo_namespace.replace("https://", "").replace("http://", "")
-        sanitized = sanitized.replace(".git", "")
-        sanitized = sanitized.replace("/", "_")
-        sanitized = sanitized.replace(".", "_")
-        sanitized = sanitized.replace(":", "_")
-        sanitized = re.sub(r"_+", "_", sanitized).strip("_")
-        return sanitized
-
-    def _get_collection_name(self, repo_namespace: Optional[str]) -> str:
-        """Build collection name using poc-ref compatible format."""
+    def _get_collection_name(self, task_id: UUID) -> str:
+        """Build collection name using task_id for isolation."""
         base = self._base_collection_name()
-        repo_slug = self._sanitize_repo_namespace(repo_namespace)
-        return f"{base}_{repo_slug}" if repo_slug else base
+        # Use task_id string (without dashes for cleaner collection names)
+        task_id_slug = str(task_id).replace("-", "")
+        return f"{base}_{task_id_slug}"
 
     def _ensure_collection(self, collection_name: str) -> None:
         """Create the collection if it is missing."""
@@ -411,17 +404,20 @@ class QdrantSync:
     async def sync_embeddings(
         self,
         task_id: UUID,
-        repo_namespace: str,
+        repo_namespace: Optional[str] = None,
         batch_size: int = 100,
     ) -> int:
         """
         Sync embeddings to Qdrant.
-        
+
+        Data is isolated by task_id (separate collection per task).
+        repo_namespace is stored in payload as metadata for reference.
+
         Args:
-            task_id: Task UUID
-            repo_namespace: Repository namespace
+            task_id: Task UUID (used for collection isolation)
+            repo_namespace: Repository namespace (stored as metadata)
             batch_size: Number of vectors per batch
-            
+
         Returns:
             Number of vectors synced
         """
@@ -459,7 +455,7 @@ class QdrantSync:
                     
                     # Push to Qdrant
                     try:
-                        await self._push_embeddings_batch(nodes, repo_namespace)
+                        await self._push_embeddings_batch(nodes, task_id, repo_namespace)
                         
                         # Mark as synced
                         for node in nodes:
@@ -481,28 +477,30 @@ class QdrantSync:
     async def _push_embeddings_batch(
         self,
         nodes: List[IndexingTaskNode],
-        repo_namespace: str,
+        task_id: UUID,
+        repo_namespace: Optional[str] = None,
     ) -> None:
         """Push a batch of embeddings to Qdrant with optimized bulk upload."""
         from qdrant_client.models import PointStruct
-        
+
         loop = asyncio.get_event_loop()
-        collection_name = self._get_collection_name(repo_namespace)
-        
+        collection_name = self._get_collection_name(task_id)
+        task_id_str = str(task_id)
+
         def do_push():
             client = self._get_client()
             self._ensure_collection(collection_name)
-            
+
             # Prepare all points at once
             points = []
             for node in nodes:
                 if not node.embedding_vector:
                     continue
-                
+
                 # Convert node_id string to UUID for Qdrant
                 # Use uuid5 to deterministically convert string IDs to UUIDs
                 node_uuid = uuid5(NAMESPACE_DNS, node.node_id)
-                
+
                 # Prepare metadata
                 metadata = {
                     "node_id": node.node_id,  # Keep original as string in metadata
@@ -511,20 +509,21 @@ class QdrantSync:
                     "qualified_name": node.qualified_name or "",
                     "file_path": node.file_path or "",
                     "language": node.language or "",
-                    "repo_namespace": repo_namespace,
+                    "task_id": task_id_str,  # Primary isolation key
+                    "repo_namespace": repo_namespace or "",  # Metadata for reference
                 }
-                
+
                 # Add text for search
                 if node.embedding_text:
                     metadata["text"] = node.embedding_text[:1000]
-                
+
                 point = PointStruct(
                     id=node_uuid,  # Use UUID instead of string
                     vector=node.embedding_vector,
                     payload=metadata
                 )
                 points.append(point)
-            
+
             # Upload all points in one batch - Qdrant handles large batches well
             if points:
                 client.upsert(
@@ -532,47 +531,48 @@ class QdrantSync:
                     points=points,
                     wait=False  # Don't wait for indexing, improves throughput
                 )
-        
+
         await loop.run_in_executor(None, do_push)
     
-    async def clear_namespace(self, repo_namespace: str) -> int:
+    async def clear_task_data(self, task_id: UUID) -> int:
         """
-        Clear all existing vectors for a repository namespace.
-        
-        Deletes and recreates the entire collection to ensure clean state.
-        
+        Clear all existing vectors for a specific indexing task.
+
+        Deletes the entire task-specific collection.
+
         Args:
-            repo_namespace: Repository identifier
-            
+            task_id: Task UUID (primary isolation key)
+
         Returns:
             Number of vectors deleted
         """
         client = self._get_client()
-        collection_name = self._get_collection_name(repo_namespace)
-        
+        collection_name = self._get_collection_name(task_id)
+
         try:
             # Get collection info to count points
             collections = client.get_collections().collections
-            
+
             if any(c.name == collection_name for c in collections):
                 collection_info = client.get_collection(collection_name)
                 point_count = collection_info.points_count if collection_info.points_count else 0
-                
+
                 if point_count > 0:
-                    # Delete entire collection and recreate
+                    # Delete entire collection (will be recreated during sync if needed)
                     client.delete_collection(collection_name)
-                    self._ensure_collection(collection_name)
-                    logger.info(f"Cleared {point_count} Qdrant vectors for {repo_namespace}")
+                    logger.info(f"Cleared {point_count} Qdrant vectors for task {task_id}")
                     return point_count
                 else:
-                    logger.info(f"No existing Qdrant vectors for {repo_namespace}")
+                    # Delete empty collection to ensure clean state
+                    client.delete_collection(collection_name)
+                    logger.info(f"Removed empty Qdrant collection for task {task_id}")
                     return 0
             else:
                 logger.info(f"Qdrant collection {collection_name} does not exist yet")
                 return 0
-                
+
         except Exception as e:
-            logger.warning(f"Error clearing Qdrant namespace: {e}")
+            logger.warning(f"Error clearing Qdrant task data: {e}")
             return 0
     
     def close(self):

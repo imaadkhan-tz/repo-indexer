@@ -234,7 +234,7 @@ class CodeAnalyzer:
     ) -> None:
         """
         Analyze files of a specific language.
-        
+
         Args:
             repo_path: Repository root path
             files: List of file info dicts for this language
@@ -244,16 +244,16 @@ class CodeAnalyzer:
             pass_number: Which pass we're on (1 or 2)
         """
         logger.info(f"Analyzing {len(files)} {language} files (pass {pass_number})...")
-        
+
         # Get detectors for this language
         detectors = []
         if detect_issues:
             detectors = DetectorFactory.get_detectors_for_language(language)
             logger.debug(f"Using {len(detectors)} detectors for {language}")
-        
+
         # Get repository node ID for CONTAINS edges
         repo_id = sha1_text(f"REPOSITORY|{builder.repo_namespace}")
-        
+
         # Process files in parallel using thread pool
         def analyze_single_file(file_info):
             try:
@@ -283,7 +283,7 @@ class CodeAnalyzer:
                 nodes, edges, contents, vectors, issues = analyzer.analyze(
                     embedder=self._embedder
                 )
-                
+
                 # Create CONTAINS edge from REPOSITORY to FILE node
                 for node_id, node in nodes.items():
                     if node.kind == NodeKind.FILE:
@@ -295,29 +295,42 @@ class CodeAnalyzer:
                         )
                         edges.append(contains_edge)
                         break
-                
+
                 return (nodes, edges, contents, vectors, issues)
             except Exception as e:
                 logger.error(f"Error analyzing {file_info.get('path', 'unknown')}: {e}")
                 return None
-        
-        # Use thread pool for parallel file processing
-        from ..utils.settings import settings
-        max_workers = min(settings.thread_pool_max_workers, len(files))
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = {executor.submit(analyze_single_file, f): f for f in files}
-            
-            for future in tqdm(
-                as_completed(futures),
-                total=len(files),
-                desc=f"Pass {pass_number}: {language}",
-                unit="file"
-            ):
-                result = future.result()
-                if result:
-                    nodes, edges, contents, vectors, issues = result
-                    # Add results to graph (thread-safe)
-                    builder.add_analysis(nodes, edges, contents, vectors, issues)
+
+        # Run the entire ThreadPoolExecutor operation in a separate thread
+        # to avoid blocking the asyncio event loop
+        def run_parallel_analysis():
+            """Execute parallel file analysis in a thread pool without blocking event loop."""
+            from ..utils.settings import settings
+            max_workers = min(settings.thread_pool_max_workers, len(files))
+            results = []
+
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                futures = {executor.submit(analyze_single_file, f): f for f in files}
+
+                for future in tqdm(
+                    as_completed(futures),
+                    total=len(files),
+                    desc=f"Pass {pass_number}: {language}",
+                    unit="file"
+                ):
+                    result = future.result()
+                    if result:
+                        results.append(result)
+
+            return results
+
+        # Run in executor to avoid blocking the event loop
+        loop = asyncio.get_event_loop()
+        results = await loop.run_in_executor(None, run_parallel_analysis)
+
+        # Add all results to graph builder (back in async context)
+        for nodes, edges, contents, vectors, issues in results:
+            builder.add_analysis(nodes, edges, contents, vectors, issues)
 
     async def analyze_single_file(
         self,

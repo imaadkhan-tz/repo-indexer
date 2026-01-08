@@ -670,31 +670,28 @@ class IndexingPipeline:
     async def _step_clear_old_data(self) -> None:
         """
         Step 6: Clear existing data before re-indexing.
-        
-        This prevents duplicate data when re-indexing the same repository.
-        Clears both Neo4j graph nodes/edges and Qdrant vectors.
+
+        This prevents duplicate data when re-indexing the same task.
+        Clears both Neo4j graph nodes/edges and Qdrant vectors for this task_id.
         """
         logger.info(f"Clearing old data for task {self.task_id}")
-        
-        task = await indexing_task_service.get_task(self.task_id)
-        repo_namespace = task.repo_url
-        
-        # Clear Neo4j graph data
-        neo4j_deleted = await self.neo4j_sync.clear_namespace(repo_namespace)
-        
-        # Clear Qdrant vector data
-        qdrant_deleted = await self.qdrant_sync.clear_namespace(repo_namespace)
-        
+
+        # Clear Neo4j graph data by task_id
+        neo4j_deleted = await self.neo4j_sync.clear_task_data(self.task_id)
+
+        # Clear Qdrant vector data by task_id
+        qdrant_deleted = await self.qdrant_sync.clear_task_data(self.task_id)
+
         logger.info(
-            f"Cleared old data: {neo4j_deleted} Neo4j nodes, "
+            f"Cleared old data for task {self.task_id}: {neo4j_deleted} Neo4j nodes, "
             f"{qdrant_deleted} Qdrant vectors"
         )
     
     async def _step_sync_neo4j(self) -> None:
-        """Step 6: Sync nodes and edges to Neo4j."""
+        """Step 7: Sync nodes and edges to Neo4j (isolated by task_id)."""
         logger.info(f"Syncing to Neo4j for task {self.task_id}")
-        
-        # Get task for repo namespace
+
+        # Get task for repo metadata
         task = await indexing_task_service.get_task(self.task_id)
         
         # Sync nodes in batches
@@ -721,10 +718,10 @@ class IndexingPipeline:
         logger.info(f"Synced {nodes_synced} nodes and {edges_synced} edges to Neo4j")
     
     async def _step_sync_qdrant(self) -> None:
-        """Step 7: Sync embeddings to Qdrant."""
+        """Step 8: Sync embeddings to Qdrant (isolated by task_id)."""
         logger.info(f"Syncing to Qdrant for task {self.task_id}")
-        
-        # Get task for repo namespace
+
+        # Get task for repo metadata
         task = await indexing_task_service.get_task(self.task_id)
         
         # Sync embeddings in batches

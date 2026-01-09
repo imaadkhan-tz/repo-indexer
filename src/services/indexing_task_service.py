@@ -33,6 +33,7 @@ class IndexingTaskService:
 
     async def create_task(
         self,
+        user_id: str,
         repo_name: str,
         repo_url: str,
         branch_name: Optional[str] = None,
@@ -40,13 +41,14 @@ class IndexingTaskService:
     ) -> IndexingTask:
         """
         Create a new indexing task.
-        
+
         Args:
+            user_id: User ID who owns this task
             repo_name: Repository name
             repo_url: Repository URL
             branch_name: Optional branch name
             github_token: Optional GitHub token (will be encrypted)
-            
+
         Returns:
             Created IndexingTask
         """
@@ -55,20 +57,21 @@ class IndexingTaskService:
             encrypted_token = None
             if github_token:
                 encrypted_token = token_encryption.encrypt(github_token)
-            
+
             task = IndexingTask(
+                user_id=user_id,
                 repo_name=repo_name,
                 repo_url=repo_url,
                 branch_name=branch_name,
                 github_token_encrypted=encrypted_token,
                 status=IndexingTaskStatus.PENDING.value,
             )
-            
+
             session.add(task)
             await session.commit()
             await session.refresh(task)
-            
-            logger.info(f"Created indexing task {task.id} for {repo_url}")
+
+            logger.info(f"Created indexing task {task.id} for user {user_id}: {repo_url}")
             return task
 
     async def get_task(self, task_id: UUID) -> Optional[IndexingTask]:
@@ -93,6 +96,7 @@ class IndexingTaskService:
 
     async def list_tasks(
         self,
+        user_id: Optional[str] = None,
         status: Optional[str] = None,
         repo_name: Optional[str] = None,
         limit: int = 50,
@@ -100,13 +104,14 @@ class IndexingTaskService:
     ) -> Tuple[List[IndexingTask], int]:
         """
         List tasks with optional filters.
-        
+
         Args:
+            user_id: Filter by user ID (exact match)
             status: Filter by status
             repo_name: Filter by repo name (partial match)
             limit: Maximum tasks to return
             offset: Pagination offset
-            
+
         Returns:
             Tuple of (tasks list, total count)
         """
@@ -114,12 +119,16 @@ class IndexingTaskService:
             # Base query
             query = select(IndexingTask).where(IndexingTask.is_deleted == False)
             count_query = select(func.count(IndexingTask.id)).where(IndexingTask.is_deleted == False)
-            
+
             # Apply filters
+            if user_id:
+                query = query.where(IndexingTask.user_id == user_id)
+                count_query = count_query.where(IndexingTask.user_id == user_id)
+
             if status:
                 query = query.where(IndexingTask.status == status)
                 count_query = count_query.where(IndexingTask.status == status)
-            
+
             if repo_name:
                 query = query.where(IndexingTask.repo_name.ilike(f"%{repo_name}%"))
                 count_query = count_query.where(IndexingTask.repo_name.ilike(f"%{repo_name}%"))
@@ -512,4 +521,46 @@ class IndexingTaskService:
                 "nodes_synced_neo4j": nodes_row[0],
                 "nodes_synced_qdrant": nodes_row[1],
                 "edges_synced_neo4j": edges_row[0],
+            }
+
+    async def validate_task_ownership(
+        self,
+        task_id: UUID,
+        user_id: str,
+    ) -> Dict[str, Any]:
+        """
+        Validate if a task belongs to a specific user.
+
+        Args:
+            task_id: Task UUID to validate
+            user_id: User ID to check ownership against
+
+        Returns:
+            Dictionary with validation result
+        """
+        async with DbContext.get_session_async() as session:
+            query = select(IndexingTask).where(
+                and_(
+                    IndexingTask.id == task_id,
+                    IndexingTask.is_deleted == False
+                )
+            )
+            result = await session.execute(query)
+            task = result.scalar_one_or_none()
+
+            if not task:
+                return {
+                    "valid": False,
+                    "task_id": task_id,
+                    "user_id": user_id,
+                    "message": "Task not found",
+                }
+
+            is_valid = task.user_id == user_id
+
+            return {
+                "valid": is_valid,
+                "task_id": task_id,
+                "user_id": user_id,
+                "message": "Task belongs to user" if is_valid else "Task does not belong to user",
             }

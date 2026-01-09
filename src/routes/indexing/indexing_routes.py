@@ -18,6 +18,8 @@ from .schemas import (
     TaskIssuesResponse,
     TaskStatsResponse,
     ErrorResponse,
+    ValidateTaskOwnershipRequest,
+    ValidateTaskOwnershipResponse,
 )
 from ...services import indexing_task_service
 
@@ -54,13 +56,14 @@ async def create_indexing_task(
     """
     try:
         task = await indexing_task_service.create_task(
+            user_id=request.user_id,
             repo_name=request.repo_name,
             repo_url=request.repo_url,
             branch_name=request.branch_name,
             github_token=request.github_token,
         )
-        
-        logger.info(f"Created indexing task {task.id} for {request.repo_url}")
+
+        logger.info(f"Created indexing task {task.id} for user {request.user_id}: {request.repo_url}")
         
         return IndexingTaskResponse.model_validate(task)
 
@@ -81,6 +84,7 @@ async def create_indexing_task(
     }
 )
 async def list_indexing_tasks(
+    user_id: Optional[str] = Query(None, description="Filter by user ID"),
     status: Optional[str] = Query(None, description="Filter by status"),
     repo_name: Optional[str] = Query(None, description="Filter by repository name"),
     limit: int = Query(50, ge=1, le=100, description="Maximum tasks to return"),
@@ -88,18 +92,20 @@ async def list_indexing_tasks(
 ):
     """
     List indexing tasks with optional filters.
-    
+
     Args:
+        user_id: Filter by user ID (exact match)
         status: Filter by task status (PENDING, CLONING, etc.)
         repo_name: Filter by repository name
         limit: Maximum number of tasks
         offset: Pagination offset
-        
+
     Returns:
         Paginated list of tasks
     """
     try:
         tasks, total = await indexing_task_service.list_tasks(
+            user_id=user_id,
             status=status,
             repo_name=repo_name,
             limit=limit,
@@ -384,19 +390,19 @@ async def get_task_stats(
 ):
     """
     Get detailed statistics for an indexing task.
-    
+
     Args:
         task_id: Task UUID
-        
+
     Returns:
         Detailed statistics including sync status
     """
     try:
         stats = await indexing_task_service.get_task_stats(task_id)
-        
+
         if not stats:
             raise HTTPException(status_code=404, detail="Task not found")
-        
+
         return TaskStatsResponse(**stats)
 
     except HTTPException:
@@ -404,3 +410,43 @@ async def get_task_stats(
     except Exception as e:
         logger.exception(f"Error getting stats for task {task_id}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post(
+    "/indexing-tasks/validate-ownership",
+    response_model=ValidateTaskOwnershipResponse,
+    responses={
+        200: {"description": "Validation result"},
+        400: {"model": ErrorResponse, "description": "Invalid request"},
+        500: {"model": ErrorResponse, "description": "Internal server error"},
+    }
+)
+async def validate_task_ownership(
+    request: ValidateTaskOwnershipRequest,
+):
+    """
+    Validate if a task belongs to a specific user.
+
+    Checks whether the provided task_id and user_id combination is valid,
+    i.e., whether the task was created by the specified user.
+
+    Args:
+        request: Validation request with task_id and user_id
+
+    Returns:
+        Validation result indicating if the combination is valid
+    """
+    try:
+        result = await indexing_task_service.validate_task_ownership(
+            task_id=request.task_id,
+            user_id=request.user_id,
+        )
+
+        return ValidateTaskOwnershipResponse(**result)
+
+    except ValueError as e:
+        logger.warning(f"Invalid validation request: {e}")
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.exception(f"Error validating task ownership: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to validate task ownership: {str(e)}")

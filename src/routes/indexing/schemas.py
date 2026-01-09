@@ -14,7 +14,13 @@ from pydantic import BaseModel, Field, field_validator, HttpUrl
 
 class CreateIndexingTaskRequest(BaseModel):
     """Request to create a new indexing task."""
-    
+
+    user_id: str = Field(
+        ...,
+        min_length=1,
+        max_length=255,
+        description="User ID who owns this task"
+    )
     repo_name: str = Field(
         ...,
         min_length=1,
@@ -37,14 +43,21 @@ class CreateIndexingTaskRequest(BaseModel):
         max_length=500,
         description="GitHub Personal Access Token for private repositories"
     )
-    
+
+    @field_validator('user_id')
+    @classmethod
+    def validate_user_id(cls, v: str) -> str:
+        if not v or not v.strip():
+            raise ValueError("user_id cannot be empty")
+        return v.strip()
+
     @field_validator('repo_name')
     @classmethod
     def validate_repo_name(cls, v: str) -> str:
         if not v or not v.strip():
             raise ValueError("repo_name cannot be empty")
         return v.strip()
-    
+
     @field_validator('repo_url')
     @classmethod
     def validate_repo_url(cls, v: str) -> str:
@@ -54,7 +67,7 @@ class CreateIndexingTaskRequest(BaseModel):
         if not (v.startswith('https://') or v.startswith('git@') or v.startswith('http://')):
             raise ValueError("repo_url must be a valid Git URL (https://, git@, or http://)")
         return v
-    
+
     @field_validator('branch_name')
     @classmethod
     def validate_branch_name(cls, v: Optional[str]) -> Optional[str]:
@@ -92,12 +105,13 @@ class TaskFilterRequest(BaseModel):
 
 class IndexingTaskResponse(BaseModel):
     """Response for an indexing task."""
-    
+
     id: UUID
+    user_id: str
     repo_name: str
     repo_url: str
     branch_name: Optional[str]
-    
+
     # Processing State
     status: str
     current_step: Optional[str]
@@ -217,7 +231,35 @@ class TaskStatsResponse(BaseModel):
 
 class ErrorResponse(BaseModel):
     """Error response."""
-    
+
     detail: str
     error_code: Optional[str] = None
     step: Optional[str] = None
+
+
+class ValidateTaskOwnershipRequest(BaseModel):
+    """Request to validate task ownership."""
+
+    task_id: UUID = Field(..., description="Task UUID to validate")
+    user_id: str = Field(
+        ...,
+        min_length=1,
+        max_length=255,
+        description="User ID to validate against"
+    )
+
+    @field_validator('user_id')
+    @classmethod
+    def validate_user_id(cls, v: str) -> str:
+        if not v or not v.strip():
+            raise ValueError("user_id cannot be empty")
+        return v.strip()
+
+
+class ValidateTaskOwnershipResponse(BaseModel):
+    """Response for task ownership validation."""
+
+    valid: bool = Field(..., description="Whether the task belongs to the user")
+    task_id: UUID = Field(..., description="Task UUID that was validated")
+    user_id: str = Field(..., description="User ID that was validated")
+    message: str = Field(..., description="Validation result message")

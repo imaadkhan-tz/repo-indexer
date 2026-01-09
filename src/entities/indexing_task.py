@@ -48,12 +48,15 @@ class IndexingTaskStatus(str, Enum):
 class IndexingTask(BaseEntityMixin, table=True):
     """
     Represents an indexing task for a repository.
-    
+
     Tracks the entire lifecycle of repository indexing from request
     to completion, including intermediate state and error information.
     """
     __tablename__ = "indexing_tasks"
     __table_args__ = {"schema": settings.database_schema}
+
+    # User Association
+    user_id: str = Field(nullable=False, index=True, max_length=255)
 
     # Input Parameters
     repo_name: str = Field(nullable=False, index=True, max_length=500)

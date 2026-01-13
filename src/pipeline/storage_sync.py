@@ -146,10 +146,16 @@ class Neo4jSync:
                         "node_type": node.node_type,
                     }
                     
-                    # Add optional properties
+                    # Add optional properties - store full content for agent access
                     if node.docstring:
-                        props["docstring"] = node.docstring[:1000]
-                    
+                        props["docstring"] = node.docstring
+
+                    if node.code_snippet:
+                        props["code_snippet"] = node.code_snippet
+
+                    if node.embedding_text:
+                        props["embedding_text"] = node.embedding_text
+
                     if node.properties:
                         for key, value in node.properties.items():
                             if isinstance(value, (str, int, float, bool)):
@@ -501,7 +507,7 @@ class QdrantSync:
                 # Use uuid5 to deterministically convert string IDs to UUIDs
                 node_uuid = uuid5(NAMESPACE_DNS, node.node_id)
 
-                # Prepare metadata
+                # Prepare metadata - store full content for agent access
                 metadata = {
                     "node_id": node.node_id,  # Keep original as string in metadata
                     "node_type": node.node_type,
@@ -513,9 +519,15 @@ class QdrantSync:
                     "repo_namespace": repo_namespace or "",  # Metadata for reference
                 }
 
-                # Add text for search
+                # Add full content for agent access (no truncation)
                 if node.embedding_text:
-                    metadata["text"] = node.embedding_text[:1000]
+                    metadata["text"] = node.embedding_text
+
+                if node.code_snippet:
+                    metadata["code_snippet"] = node.code_snippet
+
+                if node.docstring:
+                    metadata["docstring"] = node.docstring
 
                 point = PointStruct(
                     id=node_uuid,  # Use UUID instead of string

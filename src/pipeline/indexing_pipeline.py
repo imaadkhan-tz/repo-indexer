@@ -41,6 +41,7 @@ from .storage_sync import Neo4jSync, QdrantSync
 from ..graph import GraphBuilder
 from ..embedding.embedder import EMBEDDINGS_AVAILABLE
 from ..core.service_registry import ServiceRegistry
+from ..core.models.enums import EdgeType
 
 # Import embedder for vector generation
 try:
@@ -538,16 +539,45 @@ class IndexingPipeline:
             )
             node_batch.append(node)
         
+        # Also create CONTENT nodes from builder.contents
+        for content in tqdm(builder.contents, desc="Preparing CONTENT nodes", unit="node"):
+            # CONTENT node stores full code and docstring
+            content_node = IndexingTaskNode(
+                task_id=self.task_id,
+                file_id=None,
+                node_id=content.id,
+                node_type="CONTENT",
+                name=f"content_{content.owner_qname}",
+                qualified_name=f"{content.owner_qname}.__content__",
+                file_path=content.file,
+                start_line=None,
+                end_line=None,
+                code_snippet=content.code,  # Full code, no truncation
+                docstring=content.docstring,  # Full docstring, no truncation
+                language=content.language,
+                properties={
+                    "owner_id": content.owner_id,
+                    "owner_kind": content.owner_kind.value,
+                    "owner_qname": content.owner_qname,
+                },
+                embedding_vector=vector_by_content_id[content.id].embedding if content.id in vector_by_content_id else None,
+                embedding_text=content.text_for_embedding,  # Full text, no truncation
+            )
+            node_batch.append(content_node)
+
         # Bulk insert nodes in batches
         async with DbContext.get_session_async() as session:
             for i in tqdm(range(0, len(node_batch), batch_size), desc="Persisting nodes", unit="batch"):
                 batch = node_batch[i:i + batch_size]
                 session.add_all(batch)
                 await session.commit()
-        
-        logger.debug(f"Persisted {len(builder.nodes)} entity nodes")
-            
+
+        logger.debug(f"Persisted {len(builder.nodes)} entity nodes + {len(builder.contents)} CONTENT nodes")
+
         # Prepare all edges for bulk insert
+        # Filter out INDEXES edges - VECTOR nodes are not persisted to Neo4j (stored in Qdrant)
+        # HAS_CONTENT edges ARE included since CONTENT nodes are now created
+        excluded_edge_types = {EdgeType.INDEXES}
         edge_batch = [
             IndexingTaskEdge(
                 task_id=self.task_id,
@@ -557,6 +587,7 @@ class IndexingPipeline:
                 properties=edge.properties if edge.properties else None,
             )
             for edge in builder.edges
+            if edge.edge_type not in excluded_edge_types
         ]
         
         # Bulk insert edges in batches
@@ -566,7 +597,7 @@ class IndexingPipeline:
                 session.add_all(batch)
                 await session.commit()
         
-        logger.debug(f"Persisted {len(builder.edges)} edges")
+        logger.debug(f"Persisted {len(edge_batch)} edges (filtered from {len(builder.edges)} total)")
             
         # Prepare all issues for bulk insert
         issue_batch = [

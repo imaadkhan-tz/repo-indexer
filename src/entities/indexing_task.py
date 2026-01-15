@@ -7,6 +7,7 @@ from typing import Optional, List, TYPE_CHECKING
 from uuid import UUID
 
 from sqlmodel import Field, Relationship, Column
+from sqlalchemy import DateTime
 from sqlalchemy.dialects.postgresql import JSONB
 
 from .base import BaseEntityMixin
@@ -94,12 +95,12 @@ class IndexingTask(BaseEntityMixin, table=True):
     retry_count: int = Field(default=0, ge=0)
     
     # Timing
-    started_at: Optional[datetime] = Field(default=None)
-    completed_at: Optional[datetime] = Field(default=None)
+    started_at: Optional[datetime] = Field(default=None, sa_type=DateTime(timezone=False))
+    completed_at: Optional[datetime] = Field(default=None, sa_type=DateTime(timezone=False))
     
     # Worker Assignment
     worker_id: Optional[str] = Field(default=None, max_length=100)
-    locked_at: Optional[datetime] = Field(default=None)
+    locked_at: Optional[datetime] = Field(default=None, sa_type=DateTime(timezone=False))
     
     # Relationships
     files: List["IndexingTaskFile"] = Relationship(back_populates="task")

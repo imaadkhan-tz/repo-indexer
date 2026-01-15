@@ -6,7 +6,8 @@ from enum import Enum
 from typing import Optional, TYPE_CHECKING
 from uuid import UUID
 
-from sqlmodel import Field, Relationship
+from sqlmodel import Field, Relationship, Column
+from sqlalchemy import DateTime
 
 from .base import BaseEntityMixin
 from ..utils.settings import settings
@@ -63,7 +64,7 @@ class IndexingTaskFile(BaseEntityMixin, table=True):
     error_message: Optional[str] = Field(default=None, max_length=2000)
     
     # Timing
-    processed_at: Optional[datetime] = Field(default=None)
+    processed_at: Optional[datetime] = Field(default=None, sa_type=DateTime(timezone=False))
     processing_duration_ms: Optional[int] = Field(default=None)
     
     # Relationship

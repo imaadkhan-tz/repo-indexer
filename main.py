@@ -7,7 +7,7 @@ import uvicorn
 from src import settings
 
 if __name__ == "__main__":
-    cowsay.tux("Starting Taazaa AI Agent SVC...")
+    cowsay.tux("Starting Taazaa AI Indexer SVC...")
 
     uvicorn.run(
         "src.app:app",

@@ -182,7 +182,7 @@ class IndexingTaskService:
                 return None
             
             task.status = status.value
-            task.modified_on = datetime.now(timezone.utc)
+            task.modified_on = datetime.now(timezone.utc).replace(tzinfo=None)
             
             if current_step is not None:
                 task.current_step = current_step
@@ -197,10 +197,10 @@ class IndexingTaskService:
             
             # Update timing
             if status == IndexingTaskStatus.CLONING and not task.started_at:
-                task.started_at = datetime.now(timezone.utc)
+                task.started_at = datetime.now(timezone.utc).replace(tzinfo=None)
             
             if status in [IndexingTaskStatus.COMPLETED, IndexingTaskStatus.FAILED, IndexingTaskStatus.CANCELLED]:
-                task.completed_at = datetime.now(timezone.utc)
+                task.completed_at = datetime.now(timezone.utc).replace(tzinfo=None)
             
             # Update additional fields
             for key, value in kwargs.items():
@@ -244,7 +244,7 @@ class IndexingTaskService:
             
             # Lock the task
             task.worker_id = worker_id
-            task.locked_at = datetime.now(timezone.utc)
+            task.locked_at = datetime.now(timezone.utc).replace(tzinfo=None)
             
             session.add(task)
             await session.commit()
@@ -317,7 +317,7 @@ class IndexingTaskService:
             task.worker_id = None
             task.locked_at = None
             task.completed_at = None
-            task.modified_on = datetime.now(timezone.utc)
+            task.modified_on = datetime.now(timezone.utc).replace(tzinfo=None)
             
             # If resetting from specific step, we keep the data up to that point
             # Otherwise, the worker will handle resumption logic
@@ -358,12 +358,12 @@ class IndexingTaskService:
             # If pending, soft delete
             if task.status == IndexingTaskStatus.PENDING.value:
                 task.is_deleted = True
-                task.modified_on = datetime.now(timezone.utc)
+                task.modified_on = datetime.now(timezone.utc).replace(tzinfo=None)
             else:
                 # Mark as cancelled
                 task.status = IndexingTaskStatus.CANCELLED.value
-                task.completed_at = datetime.now(timezone.utc)
-                task.modified_on = datetime.now(timezone.utc)
+                task.completed_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                task.modified_on = datetime.now(timezone.utc).replace(tzinfo=None)
             
             session.add(task)
             await session.commit()

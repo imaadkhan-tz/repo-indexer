@@ -157,6 +157,9 @@ class IndexingPipeline:
                 progress_percent=100,
             )
             
+            # Trigger agents analysis
+            asyncio.create_task(self._trigger_agents_analysis())
+            
             # Update final statistics
             await self._update_final_stats()
             
@@ -639,7 +642,7 @@ class IndexingPipeline:
             
             if file_record:
                 file_record.status = status.value
-                file_record.processed_at = datetime.now(timezone.utc)
+                file_record.processed_at = datetime.now(timezone.utc).replace(tzinfo=None)
                 
                 for key, value in kwargs.items():
                     if hasattr(file_record, key):
@@ -799,3 +802,40 @@ class IndexingPipeline:
                 total_edges=stats["total_edges"],
                 total_issues=stats["total_issues"],
             )
+    
+    async def _trigger_agents_analysis(self) -> None:
+        """
+        Trigger agents analysis in the Agent Service.
+        
+        """
+        try:
+            # Get task details
+            task = await indexing_task_service.get_task(self.task_id)
+            if not task:
+                logger.warning(f"Cannot trigger analysis: task {self.task_id} not found")
+                return
+            
+            logger.info(f"Triggering analysis for task {self.task_id}")
+            
+            # Import client
+            from ..clients.agent_service_client import agent_service_client
+            
+            # Make the HTTP call
+            response = await agent_service_client.trigger_agents_analysis(
+                task_id=self.task_id,
+                user_id=task.user_id,
+                repo_namespace=task.repo_name
+            )
+            
+            if response:
+                logger.info(
+                    f"Analysis triggered successfully for task {self.task_id}: "
+                    f"analysis_run_id={response.get('id')}"
+                )
+            else:
+                logger.warning(f"Failed to trigger analysis for task {self.task_id}")
+        
+        except Exception as e:
+            # Log error but don't raise - indexing is already complete
+            logger.error(f"Failed to trigger analysis for task {self.task_id}: {e}", exc_info=True)
+

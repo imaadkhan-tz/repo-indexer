@@ -45,6 +45,11 @@ class Settings(BaseSettings):
     worker_poll_interval_seconds: int = Field(alias="WORKER_POLL_INTERVAL_SECONDS", default=5, ge=1)
     worker_enabled: bool = Field(alias="WORKER_ENABLED", default=True)
 
+    # Agent Service Integration
+    agent_service_url: str = Field(alias="AGENT_SERVICE_URL", default="http://localhost:8080")
+    agent_service_enabled: bool = Field(alias="AGENT_SERVICE_ENABLED", default=True)
+    agent_service_timeout: int = Field(alias="AGENT_SERVICE_TIMEOUT", default=30, ge=1)
+
     # Performance Configuration
     thread_pool_max_workers: int = Field(alias="THREAD_POOL_MAX_WORKERS", default=8, ge=1, le=32)
     db_batch_size: int = Field(alias="DB_BATCH_SIZE", default=1000, ge=100, le=10000)

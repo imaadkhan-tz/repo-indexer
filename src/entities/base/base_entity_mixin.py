@@ -4,12 +4,12 @@ Base entity mixin providing common fields for all entities.
 from datetime import datetime, timezone
 from uuid import UUID, uuid4
 
-from sqlmodel import SQLModel, Field
-
+from sqlmodel import SQLModel, Field, Column
+from sqlalchemy import DateTime
 
 def utcnow() -> datetime:
     """Get current UTC datetime."""
-    return datetime.now(timezone.utc)
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 class BaseEntityMixin(SQLModel, table=False):
@@ -30,12 +30,9 @@ class BaseEntityMixin(SQLModel, table=False):
 
     created_on: datetime = Field(
         default_factory=utcnow,
-        nullable=False,
+        sa_type=DateTime(timezone=False),
     )
     modified_on: datetime = Field(
         default_factory=utcnow,
-        sa_column_kwargs={
-            "onupdate": utcnow,
-        },
-        nullable=False,
+        sa_type=DateTime(timezone=False),
     )

@@ -88,13 +88,13 @@ source .venv/bin/activate
 ```bash
 python main.py
 # or directly with uvicorn if you want reload or other flags
-uvicorn src.app:app --host 0.0.0.0 --port 8081 --workers 1
+uvicorn src.app:app --host 0.0.0.0 --port 8080 --workers 1
 ```
 
 4. Visit API docs:
 
-- Open `http://localhost:8081/docs` (Swagger UI)
-- Open `http://localhost:8081/redoc` (ReDoc)
+- Open `http://localhost:8080/docs` (Swagger UI)
+- Open `http://localhost:8080/redoc` (ReDoc)
 
 ---
 

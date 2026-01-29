@@ -7,6 +7,7 @@ from typing import Optional, List, TYPE_CHECKING
 from uuid import UUID
 
 from sqlmodel import Field, Relationship, Column
+from sqlalchemy import ForeignKey
 from sqlalchemy import DateTime
 from sqlalchemy.dialects.postgresql import JSONB
 
@@ -18,6 +19,7 @@ if TYPE_CHECKING:
     from .indexing_task_node import IndexingTaskNode
     from .indexing_task_edge import IndexingTaskEdge
     from .indexing_task_issue import IndexingTaskIssue
+    from .repository import Repository
 
 
 class IndexingTaskStatus(str, Enum):
@@ -101,12 +103,20 @@ class IndexingTask(BaseEntityMixin, table=True):
     # Worker Assignment
     worker_id: Optional[str] = Field(default=None, max_length=100)
     locked_at: Optional[datetime] = Field(default=None, sa_type=DateTime(timezone=False))
-    
+
+    # Repository Association (optional - for new repo-based workflow)
+    repository_id: Optional[UUID] = Field(
+        default=None,
+        foreign_key=f"{settings.database_schema}.repositories.id",
+        index=True
+    )
+
     # Relationships
     files: List["IndexingTaskFile"] = Relationship(back_populates="task")
     nodes: List["IndexingTaskNode"] = Relationship(back_populates="task")
     edges: List["IndexingTaskEdge"] = Relationship(back_populates="task")
     issues: List["IndexingTaskIssue"] = Relationship(back_populates="task")
+    repository: Optional["Repository"] = Relationship(back_populates="indexing_tasks")
 
     @property
     def is_terminal(self) -> bool:

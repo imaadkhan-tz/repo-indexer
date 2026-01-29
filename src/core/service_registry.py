@@ -10,6 +10,7 @@ from typing import Optional
 from ..embedding.embedder import Embedder, EMBEDDINGS_AVAILABLE
 from ..pipeline.storage_sync import Neo4jSync, QdrantSync
 from ..utils.settings import settings
+from ..utils.encryption import token_encryption
 
 logger = logging.getLogger(__name__)
 
@@ -39,8 +40,15 @@ class ServiceRegistry:
         if cls._initialized:
             logger.warning("ServiceRegistry already initialized")
             return
-        
+
         logger.info("Initializing service registry...")
+
+        # Initialize token encryption
+        if settings.token_encryption_key:
+            token_encryption.initialize(settings.token_encryption_key)
+            logger.info("Token encryption initialized")
+        else:
+            logger.warning("TOKEN_ENCRYPTION_KEY not set - tokens will not be encrypted")
         
         # Initialize embedder if available
         if EMBEDDINGS_AVAILABLE:

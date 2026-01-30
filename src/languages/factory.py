@@ -29,18 +29,21 @@ class AnalyzerFactory:
         file_path: Path,
         source: str,
         detect_issues: bool = False,
-        issue_detectors: Optional[List[BaseIssueDetector]] = None
+        issue_detectors: Optional[List[BaseIssueDetector]] = None,
+        **kwargs,
     ) -> Optional[BaseLanguageAnalyzer]:
         """
         Create an analyzer for a specific file.
-        
+
         Args:
             repo_root: Root directory of the repository
             file_path: Path to the file to analyze
             source: Source code content
             detect_issues: Whether to enable issue detection
             issue_detectors: Optional list of issue detectors to use
-        
+            **kwargs: Additional keyword arguments passed to the analyzer
+                      (e.g., tsconfig, package_json for TypeScript analyzer)
+
         Returns:
             Analyzer instance if language is supported, None otherwise
         """
@@ -57,16 +60,26 @@ class AnalyzerFactory:
                 file_path=file_path,
                 source=source,
                 detect_issues=detect_issues,
-                issue_detectors=issue_detectors
+                issue_detectors=issue_detectors,
+                **kwargs,
             )
         except TypeError:
-            # Fallback for analyzers without issue_detectors parameter
-            return analyzer_class(
-                repo_root=repo_root,
-                file_path=file_path,
-                source=source,
-                detect_issues=detect_issues
-            )
+            # Fallback for analyzers without issue_detectors or extra parameters
+            try:
+                return analyzer_class(
+                    repo_root=repo_root,
+                    file_path=file_path,
+                    source=source,
+                    detect_issues=detect_issues,
+                    **kwargs,
+                )
+            except TypeError:
+                return analyzer_class(
+                    repo_root=repo_root,
+                    file_path=file_path,
+                    source=source,
+                    detect_issues=detect_issues,
+                )
 
     @staticmethod
     def create_for_language(

@@ -63,6 +63,12 @@ class Settings(BaseSettings):
     # Token Encryption
     token_encryption_key: Optional[str] = Field(alias="TOKEN_ENCRYPTION_KEY", default=None)
 
+    # GitHub API Configuration
+    github_api_base_url: str = Field(alias="GITHUB_API_BASE_URL", default="https://api.github.com")
+    github_api_timeout_seconds: int = Field(alias="GITHUB_API_TIMEOUT_SECONDS", default=30, ge=5, le=120)
+    github_api_max_retries: int = Field(alias="GITHUB_API_MAX_RETRIES", default=3, ge=0, le=10)
+    github_sync_batch_size: int = Field(alias="GITHUB_SYNC_BATCH_SIZE", default=100, ge=10, le=100)
+
     # Logging
     log_level: str = Field(alias="LOG_LEVEL", default="INFO")
 

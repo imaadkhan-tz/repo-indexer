@@ -6,6 +6,7 @@ and build the knowledge graph with cross-file reference resolution.
 """
 
 import asyncio
+import fnmatch
 import hashlib
 import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -44,6 +45,17 @@ SKIP_DIRECTORIES = {
     ".eggs",
     ".tox",
     "htmlcov",
+    # Frontend framework build/cache directories
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".angular",
+    ".svelte-kit",
+    "out",
+    ".cache",
+    ".parcel-cache",
+    "storybook-static",
+    ".output",
 }
 
 
@@ -86,6 +98,10 @@ class CodeAnalyzer:
         loop = asyncio.get_event_loop()
 
         def scan_files():
+            # Load tsconfig for include/exclude filtering of JS/TS files
+            tsconfig = self._load_tsconfig(repo_path)
+            ts_js_extensions = {'.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'}
+
             # Get all supported extensions
             for language in self._registry.get_supported_languages():
                 extensions = self._registry.get_extensions_for_language(language)
@@ -95,6 +111,12 @@ class CodeAnalyzer:
                         # Skip directories we don't want
                         if any(skip in file_path.parts for skip in SKIP_DIRECTORIES):
                             continue
+
+                        # Apply tsconfig include/exclude filtering for JS/TS files
+                        if ext in ts_js_extensions and tsconfig:
+                            relative_path_str = str(file_path.relative_to(repo_path)).replace('\\', '/')
+                            if not self._matches_tsconfig_filters(relative_path_str, tsconfig):
+                                continue
 
                         try:
                             stat = file_path.stat()
@@ -120,6 +142,132 @@ class CodeAnalyzer:
             return files, language_counts
 
         return await loop.run_in_executor(None, scan_files)
+
+    @staticmethod
+    def _load_tsconfig(repo_path: Path) -> Optional[Any]:
+        """Load tsconfig.json for include/exclude filtering."""
+        try:
+            from ..languages.typescript.utils import TsConfigReader
+            return TsConfigReader.find_and_parse(repo_path)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _matches_tsconfig_filters(relative_path: str, tsconfig: Any) -> bool:
+        """
+        Check if a file path matches tsconfig include/exclude patterns.
+
+        If include is specified, the file must match at least one include pattern.
+        If exclude is specified, the file must not match any exclude pattern.
+        If neither is specified, the file is included.
+
+        Args:
+            relative_path: File path relative to repo root (forward slashes)
+            tsconfig: Parsed TsConfig object
+
+        Returns:
+            True if the file should be included
+        """
+        # If exclude patterns are defined, check if file matches any
+        if tsconfig.exclude:
+            for pattern in tsconfig.exclude:
+                if fnmatch.fnmatch(relative_path, pattern):
+                    return False
+
+        # If include patterns are defined, file must match at least one
+        if tsconfig.include:
+            for pattern in tsconfig.include:
+                if fnmatch.fnmatch(relative_path, pattern):
+                    return True
+            return False
+
+        # No include/exclude defined - include everything
+        return True
+
+    @staticmethod
+    def _scan_tsconfigs(repo_path: Path) -> Dict[str, Any]:
+        """
+        Scan the repository for all tsconfig.json files and build a
+        directory-to-config map for monorepo support.
+
+        Each file being analyzed will use the tsconfig.json from its
+        nearest ancestor directory.
+
+        Args:
+            repo_path: Repository root path
+
+        Returns:
+            Dict mapping directory paths (str) to parsed TsConfig objects
+        """
+        try:
+            from ..languages.typescript.utils import TsConfigReader
+        except Exception:
+            return {}
+
+        tsconfig_map: Dict[str, Any] = {}
+
+        for config_path in repo_path.rglob('tsconfig.json'):
+            # Skip node_modules and other excluded directories
+            if any(skip in config_path.parts for skip in SKIP_DIRECTORIES):
+                continue
+
+            try:
+                config = TsConfigReader.parse(config_path, repo_path)
+                config_dir = str(config_path.parent.resolve())
+                tsconfig_map[config_dir] = config
+            except Exception as e:
+                logger.warning(f"Failed to parse {config_path}: {e}")
+
+        # Also scan jsconfig.json for JS-only projects
+        for config_path in repo_path.rglob('jsconfig.json'):
+            if any(skip in config_path.parts for skip in SKIP_DIRECTORIES):
+                continue
+
+            config_dir = str(config_path.parent.resolve())
+            if config_dir not in tsconfig_map:
+                try:
+                    config = TsConfigReader.parse(config_path, repo_path)
+                    tsconfig_map[config_dir] = config
+                except Exception as e:
+                    logger.warning(f"Failed to parse {config_path}: {e}")
+
+        if tsconfig_map:
+            logger.info(f"Found {len(tsconfig_map)} tsconfig.json files in repository")
+
+        return tsconfig_map
+
+    @staticmethod
+    def _find_nearest_tsconfig(file_path: Path, repo_path: Path, tsconfig_map: Dict[str, Any]) -> Optional[Any]:
+        """
+        Find the nearest ancestor tsconfig.json for a given file.
+
+        Walks up from the file's directory to the repo root, returning
+        the first matching tsconfig from the map.
+
+        Args:
+            file_path: Absolute path to the file
+            repo_path: Repository root path
+            tsconfig_map: Directory-to-TsConfig map from _scan_tsconfigs
+
+        Returns:
+            TsConfig for the nearest ancestor directory, or None
+        """
+        if not tsconfig_map:
+            return None
+
+        current = file_path.parent.resolve()
+        repo_root = repo_path.resolve()
+
+        while True:
+            dir_str = str(current)
+            if dir_str in tsconfig_map:
+                return tsconfig_map[dir_str]
+
+            if current == repo_root or current == current.parent:
+                break
+            current = current.parent
+
+        return None
 
     async def analyze_repository(
         self,
@@ -149,6 +297,9 @@ class CodeAnalyzer:
         # Create REPOSITORY root node (like poc-ref)
         self._add_repository_node(builder, repo_path, namespace)
 
+        # Pre-scan tsconfig.json files for monorepo support
+        tsconfig_map = self._scan_tsconfigs(repo_path)
+
         # Group files by language
         files_by_language: Dict[str, List[Dict]] = {}
         for file_info in files:
@@ -166,10 +317,16 @@ class CodeAnalyzer:
                 language=language,
                 builder=builder,
                 detect_issues=detect_issues,
-                pass_number=1
+                pass_number=1,
+                tsconfig_map=tsconfig_map,
             )
 
         logger.info(f"Pass 1 complete: {builder.get_symbol_table_size()} symbols in global table")
+
+        # Resolve barrel file exports (JS/TS specific)
+        if builder.global_export_map:
+            builder.resolve_barrel_exports()
+            builder.resolve_barrel_edges()
 
         # Clean up orphaned placeholders
         builder.cleanup_orphaned_placeholders()
@@ -231,6 +388,7 @@ class CodeAnalyzer:
         builder: GraphBuilder,
         detect_issues: bool,
         pass_number: int,
+        tsconfig_map: Optional[Dict[str, Any]] = None,
     ) -> None:
         """
         Analyze files of a specific language.
@@ -242,6 +400,7 @@ class CodeAnalyzer:
             builder: GraphBuilder for collecting results
             detect_issues: Whether to detect issues
             pass_number: Which pass we're on (1 or 2)
+            tsconfig_map: Directory-to-TsConfig map for per-file tsconfig resolution
         """
         logger.info(f"Analyzing {len(files)} {language} files (pass {pass_number})...")
 
@@ -254,6 +413,9 @@ class CodeAnalyzer:
         # Get repository node ID for CONTAINS edges
         repo_id = sha1_text(f"REPOSITORY|{builder.repo_namespace}")
 
+        # Determine which languages benefit from per-file tsconfig
+        ts_js_languages = {'typescript', 'javascript'}
+
         # Process files in parallel using thread pool
         def analyze_single_file(file_info):
             try:
@@ -263,6 +425,15 @@ class CodeAnalyzer:
                 if source is None:
                     return None
 
+                # Build extra kwargs for the analyzer (e.g., per-file tsconfig)
+                extra_kwargs = {}
+                if tsconfig_map and language in ts_js_languages:
+                    nearest_tsconfig = CodeAnalyzer._find_nearest_tsconfig(
+                        file_path, repo_path, tsconfig_map
+                    )
+                    if nearest_tsconfig:
+                        extra_kwargs['tsconfig'] = nearest_tsconfig
+
                 # Create analyzer using factory with detectors
                 analyzer = AnalyzerFactory.create_for_file(
                     repo_root=repo_path,
@@ -270,6 +441,7 @@ class CodeAnalyzer:
                     source=source,
                     detect_issues=detect_issues,
                     issue_detectors=detectors,
+                    **extra_kwargs,
                 )
 
                 if analyzer is None:
@@ -279,10 +451,19 @@ class CodeAnalyzer:
                 if hasattr(analyzer, 'set_global_symbol_table'):
                     analyzer.set_global_symbol_table(builder.global_symbol_table)
 
+                # Set global export map for barrel file resolution
+                if hasattr(analyzer, 'set_global_export_map') and builder.global_export_map:
+                    analyzer.set_global_export_map(builder.global_export_map)
+
                 # Run analysis
                 nodes, edges, contents, vectors, issues = analyzer.analyze(
                     embedder=self._embedder
                 )
+
+                # Capture export tracker for JS/TS barrel file resolution
+                export_tracker_data = None
+                if hasattr(analyzer, 'get_export_tracker') and hasattr(analyzer, 'get_module_path'):
+                    export_tracker_data = (analyzer.get_module_path(), analyzer.get_export_tracker())
 
                 # Create CONTAINS edge from REPOSITORY to FILE node
                 for node_id, node in nodes.items():
@@ -296,7 +477,7 @@ class CodeAnalyzer:
                         edges.append(contains_edge)
                         break
 
-                return (nodes, edges, contents, vectors, issues)
+                return (nodes, edges, contents, vectors, issues, export_tracker_data)
             except Exception as e:
                 logger.error(f"Error analyzing {file_info.get('path', 'unknown')}: {e}")
                 return None
@@ -329,8 +510,14 @@ class CodeAnalyzer:
         results = await loop.run_in_executor(None, run_parallel_analysis)
 
         # Add all results to graph builder (back in async context)
-        for nodes, edges, contents, vectors, issues in results:
+        for result in results:
+            nodes, edges, contents, vectors, issues, export_tracker_data = result
             builder.add_analysis(nodes, edges, contents, vectors, issues)
+
+            # Register export tracker for barrel file resolution
+            if export_tracker_data:
+                module_path, export_tracker = export_tracker_data
+                builder.register_export_tracker(module_path, export_tracker)
 
     async def analyze_single_file(
         self,

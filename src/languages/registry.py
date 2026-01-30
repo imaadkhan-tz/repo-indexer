@@ -219,8 +219,8 @@ def _initialize_default_languages() -> None:
 
     try:
         from .typescript import TypeScriptAnalyzer
-        _registry.register('typescript', TypeScriptAnalyzer, ['.ts', '.tsx'])
-        _registry.register('javascript', TypeScriptAnalyzer, ['.js', '.jsx', '.mjs'])
+        _registry.register('typescript', TypeScriptAnalyzer, ['.ts', '.tsx', '.mts', '.cts'])
+        _registry.register('javascript', TypeScriptAnalyzer, ['.js', '.jsx', '.mjs', '.cjs'])
     except ImportError:
         logger.debug("TypeScript analyzer not available (will be added later)")
 

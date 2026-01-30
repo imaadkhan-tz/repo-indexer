@@ -60,7 +60,11 @@ class GraphBuilder:
 
         # Issues collected during analysis
         self.issues: List[Issue] = []
-        
+
+        # Global export map for barrel file resolution (JS/TS specific)
+        # Maps module paths (e.g., "src/components/index") to their ExportTracker
+        self.global_export_map: Dict[str, Any] = {}
+
         # Thread lock for parallel processing safety
         self._lock = threading.Lock()
 
@@ -187,6 +191,228 @@ class GraphBuilder:
     def get_symbol_table_size(self) -> int:
         """Get the number of symbols in the global symbol table."""
         return len(self.global_symbol_table)
+
+    def register_export_tracker(self, module_path: str, export_tracker: Any) -> None:
+        """
+        Register an export tracker for a module.
+
+        Called after analyzing a JS/TS file to track its exports
+        for barrel file resolution.
+
+        Args:
+            module_path: Module path (e.g., "src/components/index")
+            export_tracker: ExportTracker instance from the analyzer
+        """
+        with self._lock:
+            self.global_export_map[module_path] = export_tracker
+
+    def resolve_barrel_exports(self) -> None:
+        """
+        Resolve re-exports across the global export map.
+
+        This iteratively resolves barrel file chains:
+        - export { Button } from './Button'
+        - export * from './forms'
+
+        After resolution, each ExportInfo.node_info points to the
+        actual definition node from the global symbol table.
+        """
+        if not self.global_export_map:
+            return
+
+        logger.info(f"Resolving barrel file exports across {len(self.global_export_map)} modules...")
+
+        # Import ExportKind and ExportInfo here to avoid circular imports
+        from ..languages.typescript.analyzers.export_tracker import ExportKind, ExportInfo
+
+        # Iteratively resolve re-exports until no changes (handles chained re-exports)
+        max_iterations = 10
+        for iteration in range(max_iterations):
+            changes = 0
+
+            for module_path, tracker in self.global_export_map.items():
+                # Resolve `export * from './module'` patterns
+                for source_specifier in tracker.reexport_all_sources:
+                    # The source_specifier is the raw module specifier from the export statement.
+                    # We need to find the matching module in our export map.
+                    resolved_source = self._find_module_in_export_map(source_specifier, module_path)
+                    if resolved_source and resolved_source in self.global_export_map:
+                        source_tracker = self.global_export_map[resolved_source]
+                        for name, export_info in source_tracker.exports.items():
+                            if name not in tracker.exports and name != 'default':
+                                tracker.exports[name] = ExportInfo(
+                                    exported_name=name,
+                                    local_name=export_info.local_name,
+                                    kind=ExportKind.REEXPORT,
+                                    source_module=resolved_source,
+                                    node_info=export_info.node_info,
+                                )
+                                changes += 1
+
+                # Resolve named re-exports that don't have node_info yet
+                for name, export_info in list(tracker.exports.items()):
+                    if export_info.kind == ExportKind.REEXPORT and export_info.source_module and not export_info.node_info:
+                        resolved_source = self._find_module_in_export_map(
+                            export_info.source_module, module_path
+                        )
+                        if resolved_source and resolved_source in self.global_export_map:
+                            source_tracker = self.global_export_map[resolved_source]
+                            source_export = source_tracker.get_export(export_info.local_name)
+                            if source_export and source_export.node_info:
+                                export_info.node_info = source_export.node_info
+                                changes += 1
+
+            if changes == 0:
+                break
+            logger.debug(f"Barrel resolution iteration {iteration + 1}: {changes} exports resolved")
+
+        # Link exports to actual definitions from the global symbol table
+        linked = 0
+        for module_path, tracker in self.global_export_map.items():
+            for name, export_info in tracker.exports.items():
+                if export_info.node_info:
+                    continue
+
+                # Try to find the definition in the global symbol table
+                local_name = export_info.local_name or name
+                # Try qualified name with module path
+                qname = f"{module_path}.{local_name}"
+                if qname in self.global_symbol_table:
+                    export_info.node_info = self.global_symbol_table[qname]
+                    linked += 1
+                    continue
+
+                # Try searching by simple name in the same module
+                for sym_qname, sym_info in self.global_symbol_table.items():
+                    if sym_info.name == local_name and sym_qname.startswith(module_path + "."):
+                        export_info.node_info = sym_info
+                        linked += 1
+                        break
+
+        if linked > 0:
+            logger.info(f"Linked {linked} exports to their definitions via global symbol table")
+
+        # Count resolved vs unresolved
+        total = sum(len(t.exports) for t in self.global_export_map.values())
+        resolved = sum(
+            1 for t in self.global_export_map.values()
+            for e in t.exports.values() if e.node_info
+        )
+        logger.info(f"Barrel file resolution complete: {resolved}/{total} exports resolved")
+
+    def _find_module_in_export_map(self, specifier: str, context_module: str) -> Optional[str]:
+        """
+        Find a module in the export map by its specifier relative to a context module.
+
+        Args:
+            specifier: The module specifier (e.g., './Button', '../utils')
+            context_module: The module path from which the specifier is relative
+
+        Returns:
+            Module path in the export map, or None if not found
+        """
+        if not specifier.startswith('.'):
+            # Absolute/package import - check if it's directly in the map
+            if specifier in self.global_export_map:
+                return specifier
+            return None
+
+        # Resolve relative to context module's directory
+        import posixpath
+        context_dir = posixpath.dirname(context_module)
+        resolved = posixpath.normpath(posixpath.join(context_dir, specifier))
+
+        # Try exact match
+        if resolved in self.global_export_map:
+            return resolved
+
+        # Try with /index suffix (barrel file pattern)
+        index_path = posixpath.join(resolved, "index")
+        if index_path in self.global_export_map:
+            return index_path
+
+        return None
+
+    def resolve_barrel_edges(self) -> None:
+        """
+        Redirect edges that point to barrel file re-exports to their actual definitions.
+
+        After barrel export resolution, this method walks all edges and redirects
+        any that target a barrel file module to the actual definition node.
+        """
+        if not self.global_export_map:
+            return
+
+        edge_redirects: Dict[str, str] = {}
+
+        # Build redirect map from EXTERNAL nodes that can be resolved through exports
+        for node_id, node_info in list(self.nodes.items()):
+            if node_info.kind != NodeKind.EXTERNAL:
+                continue
+            if not node_info.qname:
+                continue
+
+            # Parse qname: "module/path.exportedName"
+            parts = node_info.qname.rsplit('.', 1)
+            if len(parts) != 2:
+                continue
+
+            module_path, export_name = parts
+
+            # Check if module is in our export map
+            tracker = self.global_export_map.get(module_path)
+            if not tracker:
+                # Try index pattern
+                import posixpath
+                index_path = posixpath.join(module_path, "index")
+                tracker = self.global_export_map.get(index_path)
+
+            if not tracker:
+                continue
+
+            # Try to resolve through exports
+            export_info = tracker.get_export(export_name)
+            if export_info and export_info.node_info and export_info.node_info.id != node_id:
+                edge_redirects[node_id] = export_info.node_info.id
+                logger.debug(
+                    f"Barrel redirect: {node_info.qname} -> "
+                    f"{export_info.node_info.qname}"
+                )
+
+            # Also try 'default' for default imports
+            if export_name == 'default':
+                export_info = tracker.get_export('default')
+                if export_info and export_info.node_info and export_info.node_info.id != node_id:
+                    edge_redirects[node_id] = export_info.node_info.id
+
+        if not edge_redirects:
+            return
+
+        # Apply redirects to edges
+        updated_edges: List[Edge] = []
+        for edge in self.edges:
+            new_src = edge_redirects.get(edge.src_id, edge.src_id)
+            new_dst = edge_redirects.get(edge.dst_id, edge.dst_id)
+
+            if new_src != edge.src_id or new_dst != edge.dst_id:
+                updated_edges.append(
+                    Edge(
+                        src_id=new_src,
+                        dst_id=new_dst,
+                        edge_type=edge.edge_type,
+                        properties=edge.properties.copy() if edge.properties else {},
+                    )
+                )
+            else:
+                updated_edges.append(edge)
+
+        self.edges = updated_edges
+
+        # Remove redirected EXTERNAL nodes
+        for old_id in edge_redirects:
+            self.nodes.pop(old_id, None)
+
+        logger.info(f"Resolved {len(edge_redirects)} barrel file edge redirects")
 
     def cleanup_orphaned_placeholders(self) -> None:
         """

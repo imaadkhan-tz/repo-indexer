@@ -123,17 +123,65 @@ class GitHubSourceService:
             ValueError: If source already exists for this user
         """
         async with DbContext.get_session_async() as session:
-            # Check if source already exists
-            existing = await self._get_by_github_id(session, user_id, github_id)
+            # Check if source already exists (including soft-deleted)
+            existing = await self._get_by_github_id(session, user_id, github_id, include_deleted=True)
+            
             if existing:
-                raise ValueError(f"GitHub source '{login}' already exists for this user")
+                if existing.is_deleted:
+                    # REACTIVATE: Restore soft-deleted source
+                    now = datetime.now(timezone.utc).replace(tzinfo=None)
+                    
+                    existing.is_deleted = False
+                    existing.is_active = True
+                    existing.source_type = source_type.value
+                    existing.login = login
+                    existing.name = name or login
+                    existing.avatar_url = avatar_url
+                    existing.html_url = html_url
+                    existing.description = description
+                    existing.sync_status = GitHubSourceSyncStatus.PENDING.value
+                    existing.sync_error = None
+                    existing.last_synced_at = None
+                    existing.modified_on = now
+                    
+                    if override_token:
+                        existing.override_token = token_encryption.encrypt(override_token)
+                    
+                    session.add(existing)
+                    
+                    # Optionally reactivate associated repositories that were soft-deleted
+                    repo_query = select(Repository).where(
+                        and_(
+                            Repository.github_source_id == existing.id,
+                            Repository.user_id == user_id,
+                            Repository.is_deleted == True
+                        )
+                    )
+                    repo_result = await session.execute(repo_query)
+                    reactivated_repos = repo_result.scalars().all()
+                    
+                    for repo in reactivated_repos:
+                        repo.is_deleted = False
+                        repo.is_active = True
+                        repo.modified_on = now
+                        session.add(repo)
+                    
+                    await session.commit()
+                    await session.refresh(existing)
+                    
+                    logger.info(
+                        f"Reactivated GitHub source {existing.id} ({login}) for user {user_id} "
+                        f"(with {len(list(reactivated_repos))} repositories)"
+                    )
+                    return existing
+                else:
+                    raise ValueError(f"GitHub source '{login}' already exists for this user")
 
-            # Encrypt token if provided
+            # Create new source
             encrypted_token = None
             if override_token:
                 encrypted_token = token_encryption.encrypt(override_token)
 
-            # Create source
             source = GitHubSource(
                 user_id=user_id,
                 source_type=source_type.value,
@@ -159,15 +207,25 @@ class GitHubSourceService:
         session,
         user_id: str,
         github_id: int,
+        include_deleted: bool = False,
     ) -> Optional[GitHubSource]:
-        """Internal method to get source by GitHub ID."""
-        query = select(GitHubSource).where(
-            and_(
-                GitHubSource.user_id == user_id,
-                GitHubSource.github_id == github_id,
-                GitHubSource.is_deleted == False
-            )
-        )
+        """Internal method to get source by GitHub ID.
+        
+        Args:
+            session: Database session
+            user_id: User identifier
+            github_id: GitHub's numeric ID
+            include_deleted: If True, includes soft-deleted sources
+        """
+        conditions = [
+            GitHubSource.user_id == user_id,
+            GitHubSource.github_id == github_id,
+        ]
+        
+        if not include_deleted:
+            conditions.append(GitHubSource.is_deleted == False)
+        
+        query = select(GitHubSource).where(and_(*conditions))
         result = await session.execute(query)
         return result.scalar_one_or_none()
 

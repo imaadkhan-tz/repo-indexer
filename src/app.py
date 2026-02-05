@@ -39,7 +39,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     
     # Initialize language modules (registers analyzers and detectors)
     logger.info("Initializing language support...")
-    from src.languages import python, csharp
+    from src.languages import python, csharp, java
     logger.info("Language support initialized")
     
     # Initialize shared services (embedder, storage clients)

@@ -56,6 +56,14 @@ SKIP_DIRECTORIES = {
     ".parcel-cache",
     "storybook-static",
     ".output",
+    # Java build/cache directories
+    ".gradle",
+    ".mvn",
+    "generated-sources",
+    "generated-test-sources",
+    "apt_generated",
+    "generated",
+    "bin",
 }
 
 
@@ -413,6 +421,16 @@ class CodeAnalyzer:
         # Get repository node ID for CONTAINS edges
         repo_id = sha1_text(f"REPOSITORY|{builder.repo_namespace}")
 
+        # Build per-repo project structure for Java (once, not per-file)
+        java_project = None
+        if language == 'java':
+            try:
+                from ..languages.java.utils.package_resolver import JavaProjectStructure
+                java_project = JavaProjectStructure(repo_path)
+                logger.debug(f"Java project structure: {len(java_project.source_roots)} source roots")
+            except Exception as e:
+                logger.warning(f"Failed to build Java project structure: {e}")
+
         # Determine which languages benefit from per-file tsconfig
         ts_js_languages = {'typescript', 'javascript'}
 
@@ -425,8 +443,10 @@ class CodeAnalyzer:
                 if source is None:
                     return None
 
-                # Build extra kwargs for the analyzer (e.g., per-file tsconfig)
+                # Build extra kwargs for the analyzer (e.g., per-file tsconfig, java project)
                 extra_kwargs = {}
+                if java_project and language == 'java':
+                    extra_kwargs['java_project'] = java_project
                 if tsconfig_map and language in ts_js_languages:
                     nearest_tsconfig = CodeAnalyzer._find_nearest_tsconfig(
                         file_path, repo_path, tsconfig_map

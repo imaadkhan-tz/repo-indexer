@@ -222,10 +222,19 @@ def _initialize_default_languages() -> None:
         _registry.register('typescript', TypeScriptAnalyzer, ['.ts', '.tsx', '.mts', '.cts'])
         _registry.register('javascript', TypeScriptAnalyzer, ['.js', '.jsx', '.mjs', '.cjs'])
     except ImportError:
-        logger.debug("TypeScript analyzer not available (will be added later)")
+        logger.debug("TypeScript analyzer not available")
 
     try:
         from .csharp import CSharpAnalyzer
         _registry.register('csharp', CSharpAnalyzer, ['.cs'])
     except ImportError:
-        logger.debug("C# analyzer not available (will be added later)")
+        logger.debug("C# analyzer not available")
+
+    try:
+        from .java import JavaAnalyzer
+        _registry.register('java', JavaAnalyzer, ['.java'])
+    except ImportError:
+        logger.warning(
+            "Java analyzer not available - tree-sitter-language-pack may be missing the Java grammar."
+            "Java files will not be indexed."
+        )

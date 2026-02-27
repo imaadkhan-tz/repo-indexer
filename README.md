@@ -25,6 +25,16 @@ This README explains what the project is, how to configure and run it locally wi
 
 ---
 
+## Version
+
+Current version: **0.1.1**
+
+### Recent Changes
+- **v0.1.1** - Add secret scanning and redaction for indexed source code
+- **v0.1.0** - Initial release (multi-language code indexing with Neo4j and Qdrant)
+
+---
+
 **Prerequisites (local development)**
 
 - Python 3.12

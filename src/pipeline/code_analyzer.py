@@ -15,9 +15,13 @@ from typing import Any, Dict, List, Optional, Tuple
 from tqdm import tqdm
 
 from ..core.models import NodeInfo, Edge, ContentNode, VectorNode, Issue, NodeKind, EdgeType
+from ..core.models.base import Span
+from ..core.models.enums import IssueCategory, IssueSeverity
 from ..core.utils import read_file_content, sha1_text
 from ..graph import GraphBuilder
 from ..languages import AnalyzerFactory, DetectorFactory, get_registry
+from ..security import SecretScanner, SecretRedactor
+from ..utils.settings import settings
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +90,9 @@ class CodeAnalyzer:
         """
         self._embedder = embedder
         self._registry = get_registry()
+        self._secret_scanning_enabled = settings.secret_scanning_enabled
+        self._secret_scanner = SecretScanner() if self._secret_scanning_enabled else None
+        self._secret_redactor = SecretRedactor() if self._secret_scanning_enabled else None
 
     async def discover_files(
         self,
@@ -340,6 +347,15 @@ class CodeAnalyzer:
         builder.cleanup_orphaned_placeholders()
 
         logger.info(f"Analysis complete: {builder.metrics.total_files} files processed")
+
+        if self._secret_scanning_enabled:
+            secret_count = sum(
+                1 for issue in builder.issues
+                if issue.category == IssueCategory.SECRET_DETECTED
+            )
+            if secret_count == 0:
+                logger.info("No secrets detected across all files")
+
         return builder
     
     def _add_repository_node(
@@ -475,10 +491,84 @@ class CodeAnalyzer:
                 if hasattr(analyzer, 'set_global_export_map') and builder.global_export_map:
                     analyzer.set_global_export_map(builder.global_export_map)
 
+                # Build content processor for secret redaction
+                secret_findings = []
+                content_processor = None
+
+                if self._secret_scanning_enabled:
+                    def content_processor(contents, source, file_path,
+                                          _scanner=self._secret_scanner,
+                                          _redactor=self._secret_redactor,
+                                          _findings=secret_findings,
+                                          _filename=file_info["path"]):
+                        try:
+                            findings = _scanner.scan_string(source, _filename)
+                            if not findings:
+                                return
+                            _findings.extend(findings)
+                            seen = set()
+                            for f in findings:
+                                if f.secret_value not in seen:
+                                    seen.add(f.secret_value)
+                            for content in contents:
+                                content.code = _redactor.redact(content.code, findings)
+                                content.docstring = _redactor.redact(content.docstring, findings)
+                                content.text_for_embedding = (
+                                    (content.docstring or "") + "\n" + (content.code or "")
+                                ).strip()
+                            logger.warning(
+                                "Secrets detected in %s: %d finding(s) — values redacted",
+                                _filename,
+                                len(findings),
+                            )
+                        except Exception as e:
+                            logger.error(
+                                "Secret scanning/redaction failed for %s, "
+                                "skipping redaction — file analysis continues: %s",
+                                _filename,
+                                e,
+                            )
+
                 # Run analysis
                 nodes, edges, contents, vectors, issues = analyzer.analyze(
-                    embedder=self._embedder
+                    embedder=self._embedder,
+                    content_processor=content_processor,
                 )
+
+                # Create Issue objects for any detected secrets
+                if secret_findings:
+                    redacted_lines = {}
+                    source_lines = source.splitlines()
+                    for sf in secret_findings:
+                        if sf.line_number not in redacted_lines:
+                            ln = sf.line_number
+                            if 1 <= ln <= len(source_lines):
+                                redacted_lines[ln] = self._secret_redactor.redact(
+                                    source_lines[ln - 1], secret_findings
+                                )
+                    for sf in secret_findings:
+                        issues.append(Issue(
+                            severity=IssueSeverity.CRITICAL,
+                            category=IssueCategory.SECRET_DETECTED,
+                            message=(
+                                f"Hardcoded secret detected ({sf.secret_type})"
+                                f": value redacted before storage"
+                            ),
+                            file=file_info["path"],
+                            span=Span(
+                                start_line=sf.line_number,
+                                start_col=0,
+                                end_line=sf.line_number,
+                                end_col=0,
+                            ),
+                            metadata={
+                                "secret_type": sf.secret_type,
+                                "redacted": True,
+                                "code_snippet": redacted_lines.get(
+                                    sf.line_number, ""
+                                ),
+                            },
+                        ))
 
                 # Capture export tracker for JS/TS barrel file resolution
                 export_tracker_data = None
@@ -581,7 +671,31 @@ class CodeAnalyzer:
         if hasattr(analyzer, 'set_global_symbol_table'):
             analyzer.set_global_symbol_table(builder.global_symbol_table)
 
-        return analyzer.analyze(embedder=self._embedder)
+        content_processor = None
+
+        if self._secret_scanning_enabled:
+            def content_processor(contents, source_text, fpath):
+                try:
+                    findings = self._secret_scanner.scan_string(source_text, str(file_path))
+                    if findings:
+                        for content in contents:
+                            content.code = self._secret_redactor.redact(content.code, findings)
+                            content.docstring = self._secret_redactor.redact(content.docstring, findings)
+                            content.text_for_embedding = (
+                                (content.docstring or "") + "\n" + (content.code or "")
+                            ).strip()
+                except Exception as e:
+                    logger.error(
+                        "Secret scanning/redaction failed for %s, "
+                        "skipping redaction — file analysis continues: %s",
+                        str(file_path),
+                        e,
+                    )
+
+        return analyzer.analyze(
+            embedder=self._embedder,
+            content_processor=content_processor,
+        )
 
     def get_supported_languages(self) -> List[str]:
         """Get list of supported programming languages."""

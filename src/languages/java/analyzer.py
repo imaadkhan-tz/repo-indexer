@@ -7,7 +7,7 @@ relationships, and quality issues into the indexer's graph model.
 
 import logging
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import tree_sitter_language_pack
 
@@ -126,7 +126,11 @@ class JavaAnalyzer(BaseLanguageAnalyzer):
         self.node_builder.global_symbol_table = global_symbol_table
         self.imports.set_global_symbol_table(global_symbol_table)
 
-    def analyze(self, embedder=None) -> Tuple[
+    def analyze(
+        self,
+        embedder=None,
+        content_processor: Optional[Callable] = None,
+    ) -> Tuple[
         Dict[str, NodeInfo],
         List[Edge],
         List[ContentNode],
@@ -233,6 +237,10 @@ class JavaAnalyzer(BaseLanguageAnalyzer):
         # Reference tracking
         reference_tracker = ReferenceTracker()
         reference_tracker.add_edges(self.edge_builder.get_edges(), self.nodes)
+
+        # Apply content processor (e.g., secret redaction) before embeddings
+        if content_processor:
+            content_processor(self.contents, self.source, str(self.file_path))
 
         # Generate embeddings
         if embedder:

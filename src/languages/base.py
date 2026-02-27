@@ -7,7 +7,7 @@ for each programming language to enable code analysis.
 
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..core.models import NodeInfo, Edge, ContentNode, VectorNode, Issue, NodeKind, EdgeType
 
@@ -60,7 +60,11 @@ class BaseLanguageAnalyzer(ABC):
         self.issues: List[Issue] = []
 
     @abstractmethod
-    def analyze(self, embedder: Any = None) -> Tuple[
+    def analyze(
+        self,
+        embedder: Any = None,
+        content_processor: Optional[Callable] = None,
+    ) -> Tuple[
         Dict[str, NodeInfo],
         List[Edge],
         List[ContentNode],
@@ -76,11 +80,15 @@ class BaseLanguageAnalyzer(ABC):
         2. Extract code entities (classes, functions, variables, etc.)
         3. Identify relationships (calls, imports, inheritance, etc.)
         4. Optionally detect code quality issues
-        5. Generate embeddings if embedder is provided
-        
+        5. Apply content_processor (e.g., secret redaction) if provided
+        6. Generate embeddings if embedder is provided
+
         Args:
             embedder: Optional embedder for generating semantic vectors
-        
+            content_processor: Optional callback to process content nodes
+                before embedding generation. Called with
+                (contents: List[ContentNode], source: str, file_path: str).
+
         Returns:
             Tuple of (nodes, edges, contents, vectors, issues)
         """

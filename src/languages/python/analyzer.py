@@ -12,7 +12,7 @@ This module has been refactored into smaller components for better maintainabili
 import ast
 import logging
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from ..base import BaseLanguageAnalyzer
 from ...core.models import (
@@ -115,7 +115,11 @@ class PythonAnalyzer(BaseLanguageAnalyzer):
         self.node_builder.global_symbol_table = global_symbol_table
         self.imports.set_global_symbol_table(global_symbol_table)
 
-    def analyze(self, embedder=None) -> Tuple[
+    def analyze(
+        self,
+        embedder=None,
+        content_processor: Optional[Callable] = None,
+    ) -> Tuple[
         Dict[str, NodeInfo],
         List[Edge],
         List[ContentNode],
@@ -124,16 +128,18 @@ class PythonAnalyzer(BaseLanguageAnalyzer):
     ]:
         """
         Analyze the Python file.
-        
+
         Main entry point that parses the file, walks the AST, and extracts
         all code entities and relationships.
-        
+
         Args:
             embedder: Optional embedder for generating vector embeddings
-            
+            content_processor: Optional callback to process content nodes
+                before embedding generation (e.g., secret redaction)
+
         Returns:
             Tuple of (nodes, edges, contents, vectors, issues)
-            
+
         Raises:
             SyntaxError: If the Python file has syntax errors
         """
@@ -225,6 +231,10 @@ class PythonAnalyzer(BaseLanguageAnalyzer):
             f"Calls={ref_stats['total_calls']}, Uses={ref_stats['total_uses']}, "
             f"References={ref_stats['total_references']}, Imports={ref_stats['total_imports']}"
         )
+
+        # Apply content processor (e.g., secret redaction) before embeddings
+        if content_processor:
+            content_processor(self.contents, self.source, str(self.file_path))
 
         # Generate embeddings if requested
         if embedder:

@@ -54,6 +54,7 @@ class EdgeType(str, Enum):
 
 class IssueSeverity(str, Enum):
     """Severity levels for code issues."""
+    CRITICAL = "CRITICAL"
     ERROR = "ERROR"
     WARNING = "WARNING"
     INFO = "INFO"
@@ -70,3 +71,4 @@ class IssueCategory(str, Enum):
     BUG = "bug"
     STYLE = "style"
     DEPRECATED = "deprecated"
+    SECRET_DETECTED = "secret_detected"

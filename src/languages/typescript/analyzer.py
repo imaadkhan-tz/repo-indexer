@@ -7,7 +7,7 @@ source files using Tree-sitter for parsing.
 
 import logging
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import tree_sitter_language_pack
 
@@ -187,7 +187,11 @@ class TypeScriptAnalyzer(BaseLanguageAnalyzer):
         """
         self.import_resolver.global_export_map = global_export_map
 
-    def analyze(self, embedder: Any = None) -> Tuple[
+    def analyze(
+        self,
+        embedder: Any = None,
+        content_processor: Optional[Callable] = None,
+    ) -> Tuple[
         Dict[str, NodeInfo],
         List[Edge],
         List[ContentNode],
@@ -199,6 +203,8 @@ class TypeScriptAnalyzer(BaseLanguageAnalyzer):
 
         Args:
             embedder: Optional embedder for generating semantic vectors
+            content_processor: Optional callback to process content nodes
+                before embedding generation (e.g., secret redaction)
 
         Returns:
             Tuple of (nodes, edges, contents, vectors, issues)
@@ -216,6 +222,12 @@ class TypeScriptAnalyzer(BaseLanguageAnalyzer):
             # Visit AST and extract entities
             # This will be implemented in Phase 3 with TypeScriptASTVisitor
             self._visit_tree(tree.root_node)
+
+            # Apply content processor (e.g., secret redaction) before embeddings
+            if content_processor:
+                content_processor(
+                    self.edge_builder.get_contents(), self.source, str(self.file_path)
+                )
 
             # Generate embeddings if embedder is provided
             if embedder:

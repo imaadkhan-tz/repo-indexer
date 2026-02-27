@@ -2,7 +2,7 @@
 Application settings using Pydantic Settings.
 """
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -71,6 +71,52 @@ class Settings(BaseSettings):
 
     # Logging
     log_level: str = Field(alias="LOG_LEVEL", default="INFO")
+
+    # Secret Scanning Configuration
+    secret_scanning_enabled: bool = Field(alias="SECRET_SCANNING_ENABLED", default=True)
+    secret_scanning_base64_entropy_limit: float = Field(
+        alias="SECRET_SCANNING_BASE64_ENTROPY_LIMIT", default=4.0, ge=0.0, le=8.0
+    )
+    secret_scanning_hex_entropy_limit: float = Field(
+        alias="SECRET_SCANNING_HEX_ENTROPY_LIMIT", default=3.0, ge=0.0, le=8.0
+    )
+    secret_scanning_min_secret_length: int = Field(
+        alias="SECRET_SCANNING_MIN_SECRET_LENGTH", default=5, ge=1, le=100
+    )
+    secret_scanning_redacted_placeholder: str = Field(
+        alias="SECRET_SCANNING_REDACTED_PLACEHOLDER", default="***REDACTED***"
+    )
+    secret_scanning_disabled_filters: List[str] = Field(
+        alias="SECRET_SCANNING_DISABLED_FILTERS",
+        default=[
+            "detect_secrets.filters.heuristic.is_likely_id_string",
+            "detect_secrets.filters.heuristic.is_prefixed_with_dollar_sign",
+            "detect_secrets.filters.heuristic.is_templated_secret",
+        ],
+    )
+    secret_scanning_value_denylist: List[str] = Field(
+        alias="SECRET_SCANNING_VALUE_DENYLIST",
+        default=[
+            "true", "false", "null", "none", "undefined",
+            "yes", "no", "on", "off",
+            "enabled", "disabled",
+            "default", "example", "placeholder", "changeme",
+            "test", "testing", "development", "production", "staging",
+            "localhost",
+        ],
+    )
+    secret_scanning_keyword_detector_enabled: bool = Field(
+        alias="SECRET_SCANNING_KEYWORD_DETECTOR_ENABLED", default=False
+    )
+    secret_scanning_decode_and_rescan: bool = Field(
+        alias="SECRET_SCANNING_DECODE_AND_RESCAN", default=True
+    )
+    secret_scanning_min_base64_length: int = Field(
+        alias="SECRET_SCANNING_MIN_BASE64_LENGTH", default=16, ge=1
+    )
+    secret_scanning_min_hex_length: int = Field(
+        alias="SECRET_SCANNING_MIN_HEX_LENGTH", default=20, ge=1
+    )
 
     @field_validator('database_url')
     @classmethod

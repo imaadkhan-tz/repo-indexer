@@ -8,6 +8,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import ORJSONResponse
 
+from src.__version__ import __version__
 from src.db import DbContext
 from src.exceptions import register_exception_handlers
 from src.middlewares import RequestLoggerMiddleware
@@ -35,7 +36,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     
     # Configure logging
     configure_logging()
-    logger.info("Starting Indexer Service...")
+    logger.info(f"Starting Indexer Service v{__version__}...")
     
     # Initialize language modules (registers analyzers and detectors)
     logger.info("Initializing language support...")
@@ -65,7 +66,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     yield
     
     # Shutdown
-    logger.info("Shutting down Indexer Service...")
+    logger.info(f"Shutting down Indexer Service v{__version__}...")
     
     # Stop background worker
     if _indexing_worker:
@@ -92,7 +93,7 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title="Code Indexer Service",
         description="A service for indexing code repositories with graph and vector storage",
-        version="1.0.0",
+        version=__version__,
         default_response_class=ORJSONResponse,
         lifespan=lifespan,
         docs_url="/docs",

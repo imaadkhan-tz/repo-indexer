@@ -6,7 +6,7 @@ Analyzes C# source code using Tree-sitter.
 
 import logging
 from pathlib import Path
-from typing import Dict, List, Tuple, Optional
+from typing import Callable, Dict, List, Tuple, Optional
 
 import tree_sitter_language_pack
 
@@ -85,7 +85,11 @@ class CsharpAnalyzer(BaseLanguageAnalyzer):
         """
         self.node_builder.global_symbol_table = global_symbol_table
 
-    def analyze(self, embedder=None) -> Tuple[
+    def analyze(
+        self,
+        embedder=None,
+        content_processor: Optional[Callable] = None,
+    ) -> Tuple[
         Dict[str, NodeInfo],
         List[Edge],
         List[ContentNode],
@@ -172,7 +176,11 @@ class CsharpAnalyzer(BaseLanguageAnalyzer):
         
         # Note: detectors are now called during AST visiting (like Python),
         # so we don't need to run them again here on all nodes
-        
+
+        # Apply content processor (e.g., secret redaction) before embeddings
+        if content_processor:
+            content_processor(self.contents, self.source, str(self.file_path))
+
         # Embeddings - must add vectors before getting vectors list
         if embedder:
             for content in self.contents:

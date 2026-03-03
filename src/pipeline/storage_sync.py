@@ -30,7 +30,8 @@ class Neo4jSync:
     def __init__(self):
         """Initialize Neo4j sync."""
         self._driver = None
-    
+        self._indexes_ensured = False
+
     def _get_driver(self):
         """Get or create Neo4j driver."""
         if self._driver is None:
@@ -43,7 +44,41 @@ class Neo4jSync:
             except Exception as e:
                 logger.error(f"Failed to connect to Neo4j: {e}")
                 raise
+            self._ensure_indexes()
         return self._driver
+
+    def _ensure_indexes(self):
+        """Create Neo4j indexes on Node label (idempotent, runs once per app lifetime).
+
+        Also drops the legacy ``node_id_unique`` constraint that enforces
+        uniqueness on ``Node.id`` alone — our MERGE key is now ``(id, task_id)``
+        so the same node ID may exist under different tasks.
+        """
+        if self._indexes_ensured:
+            return
+        try:
+            with self._driver.session(database=settings.neo4j_database) as session:
+                # ── Drop legacy unique constraint on Node.id ──
+                # It conflicts with per-task isolation (same id, different task_id).
+                try:
+                    session.run("DROP CONSTRAINT node_id_unique IF EXISTS")
+                    logger.info("Dropped legacy node_id_unique constraint")
+                except Exception:
+                    pass  # constraint may not exist — that's fine
+
+                # ── Create composite unique constraint on (id, task_id) ──
+                session.run(
+                    "CREATE CONSTRAINT node_id_task_unique IF NOT EXISTS "
+                    "FOR (n:Node) REQUIRE (n.id, n.task_id) IS UNIQUE"
+                )
+
+                # ── Single-property indexes for query performance ──
+                session.run("CREATE INDEX node_task_id IF NOT EXISTS FOR (n:Node) ON (n.task_id)")
+                session.run("CREATE INDEX node_file_path IF NOT EXISTS FOR (n:Node) ON (n.file_path)")
+            self._indexes_ensured = True
+            logger.info("Neo4j indexes ensured (composite unique on id+task_id, task_id, file_path)")
+        except Exception as e:
+            logger.warning(f"Failed to create Neo4j indexes: {e}")
     
     async def sync_nodes(
         self,
@@ -178,23 +213,23 @@ class Neo4jSync:
                     for node_type, type_nodes in nodes_by_type.items():
                         query = f"""
                             UNWIND $nodes AS nodeData
-                            MERGE (n:{node_type} {{id: nodeData.id}})
-                            SET n += nodeData
+                            MERGE (n:{node_type} {{id: nodeData.id, task_id: nodeData.task_id}})
+                            SET n += nodeData, n:Node
                             RETURN count(n) as created
                         """
                         session.run(query, nodes=type_nodes)  # type: ignore
-                        
+
                 except Exception as e:
                     logger.warning(f"Bulk UNWIND failed, using individual inserts: {e}")
                     # Fallback to individual inserts if UNWIND fails
                     for node_data in nodes_data:
                         node_type = node_data.pop('node_type')
                         fallback_query = f"""
-                            MERGE (n:{node_type} {{id: $id}})
-                            SET n += $props
+                            MERGE (n:{node_type} {{id: $id, task_id: $task_id}})
+                            SET n += $props, n:Node
                             RETURN n
                         """
-                        session.run(fallback_query, id=node_data['id'], props=node_data)  # type: ignore
+                        session.run(fallback_query, id=node_data['id'], task_id=task_id_str, props=node_data)  # type: ignore
         
         await loop.run_in_executor(None, do_push)
     
@@ -245,8 +280,8 @@ class Neo4jSync:
                     
                     # Push to Neo4j
                     try:
-                        await self._push_edges_batch(edges)
-                        
+                        await self._push_edges_batch(edges, task_id)
+
                         # Mark as synced
                         for edge in edges:
                             edge.pushed_to_neo4j = True
@@ -264,13 +299,14 @@ class Neo4jSync:
         
         return total_synced
     
-    async def _push_edges_batch(self, edges: List[IndexingTaskEdge]) -> None:
+    async def _push_edges_batch(self, edges: List[IndexingTaskEdge], task_id: UUID) -> None:
         """Push a batch of edges to Neo4j using UNWIND for better performance."""
         loop = asyncio.get_event_loop()
-        
+        task_id_str = str(task_id)
+
         def do_push():
             driver = self._get_driver()
-            
+
             with driver.session(database=settings.neo4j_database) as session:
                 # Group edges by type for bulk processing
                 edges_by_type = {}
@@ -278,29 +314,30 @@ class Neo4jSync:
                     edge_type = edge.edge_type
                     if edge_type not in edges_by_type:
                         edges_by_type[edge_type] = []
-                    
+
                     edges_by_type[edge_type].append({
                         "source_id": edge.source_node_id,
                         "target_id": edge.target_node_id,
                         "props": edge.properties or {}
                     })
-                
-                # Create edges in bulk per type
+
+                # Create edges in bulk per type — scoped to current task's nodes
+                # Use :Node label so Neo4j can leverage the task_id index
                 for edge_type, edge_list in edges_by_type.items():
                     query = f"""
                         UNWIND $edges AS edgeData
-                        MATCH (a {{id: edgeData.source_id}})
-                        MATCH (b {{id: edgeData.target_id}})
+                        MATCH (a:Node {{id: edgeData.source_id, task_id: $task_id}})
+                        MATCH (b:Node {{id: edgeData.target_id, task_id: $task_id}})
                         MERGE (a)-[r:{edge_type}]->(b)
                         SET r += edgeData.props
                     """
-                    
+
                     # Process in chunks of 1000 to avoid memory issues
                     chunk_size = 1000
                     for i in range(0, len(edge_list), chunk_size):
                         chunk = edge_list[i:i + chunk_size]
-                        session.run(query, edges=chunk)  # type: ignore
-        
+                        session.run(query, edges=chunk, task_id=task_id_str)  # type: ignore
+
         await loop.run_in_executor(None, do_push)
     
     async def clear_task_data(self, task_id: UUID) -> int:
@@ -322,9 +359,9 @@ class Neo4jSync:
             driver = self._get_driver()
 
             with driver.session(database=settings.neo4j_database) as session:
-                # Count existing nodes
+                # Count existing nodes (use Node label to leverage task_id index)
                 count_result = session.run(
-                    "MATCH (n {task_id: $task_id}) RETURN count(n) as count",
+                    "MATCH (n:Node {task_id: $task_id}) RETURN count(n) as count",
                     {"task_id": task_id_str}
                 )
                 result_record = count_result.single()
@@ -333,7 +370,7 @@ class Neo4jSync:
                 if node_count > 0:
                     # Delete all nodes with task_id (DETACH DELETE removes edges too)
                     session.run(
-                        "MATCH (n {task_id: $task_id}) DETACH DELETE n",
+                        "MATCH (n:Node {task_id: $task_id}) DETACH DELETE n",
                         {"task_id": task_id_str}
                     )
                     logger.info(f"Cleared {node_count} Neo4j nodes for task {task_id}")
@@ -390,8 +427,8 @@ class QdrantSync:
         return f"{base}_{task_id_slug}"
 
     def _ensure_collection(self, collection_name: str) -> None:
-        """Create the collection if it is missing."""
-        from qdrant_client.models import Distance, VectorParams
+        """Create the collection if it is missing, with payload indexes."""
+        from qdrant_client.models import Distance, VectorParams, PayloadSchemaType
 
         client = self._get_client()
         collections = client.get_collections().collections
@@ -406,6 +443,14 @@ class QdrantSync:
             ),
         )
         logger.info(f"Created Qdrant collection: {collection_name}")
+
+        # Add payload indexes for efficient filtering
+        for field_name in ("task_id", "file_path", "node_type"):
+            client.create_payload_index(
+                collection_name=collection_name,
+                field_name=field_name,
+                field_schema=PayloadSchemaType.KEYWORD,
+            )
     
     async def sync_embeddings(
         self,

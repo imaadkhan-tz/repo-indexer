@@ -46,8 +46,8 @@ class NodeBuilder(BaseNodeBuilder):
             language: Programming language name
             global_symbol_table: Optional reference to global symbol table from GraphBuilder
         """
-        # Initialize BaseNodeBuilder
-        BaseNodeBuilder.__init__(self, file_path)
+        # Initialize BaseNodeBuilder with repo_root for relative path computation
+        BaseNodeBuilder.__init__(self, file_path, repo_root=repo_root)
         
         self.source = source
         self.repo_root = repo_root
@@ -124,9 +124,9 @@ class NodeBuilder(BaseNodeBuilder):
         """
         span = self.span_for(node)
         slice_hash = sha1_text(self.slice_text(node)) if node else ""
-        base = f"{self.file_path.as_posix()}|{kind.value}|{qname}|{span}|{slice_hash}"
+        base = f"{self.relative_file_path.as_posix()}|{kind.value}|{qname}|{span}|{slice_hash}"
         return sha1_text(base)
-    
+
     def mk_node(
         self,
         kind: NodeKind,
@@ -137,14 +137,14 @@ class NodeBuilder(BaseNodeBuilder):
     ) -> NodeInfo:
         """
         Create a NodeInfo object.
-        
+
         Args:
             kind: Type of node
             qname: Fully qualified name
             name: Simple name
             node: AST node (can be None)
             **metadata: Additional metadata
-            
+
         Returns:
             NodeInfo object
         """
@@ -157,7 +157,7 @@ class NodeBuilder(BaseNodeBuilder):
             kind=kind,
             qname=qname,
             name=name,
-            file=str(self.file_path),
+            file=str(self.relative_file_path),
             language=self.language,
             span=span,
             hash=slice_hash,

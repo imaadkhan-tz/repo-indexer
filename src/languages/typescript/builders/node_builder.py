@@ -110,7 +110,7 @@ class NodeBuilder(BaseNodeBuilder):
             language: Programming language name
             global_symbol_table: Reference to global symbol table for cross-file resolution
         """
-        BaseNodeBuilder.__init__(self, file_path)
+        BaseNodeBuilder.__init__(self, file_path, repo_root=repo_root)
 
         self.source = source
         self.repo_root = repo_root
@@ -195,7 +195,7 @@ class NodeBuilder(BaseNodeBuilder):
         """
         span = self.span_for(node)
         slice_hash = sha1_text(self.slice_text(node)) if node else ""
-        base = f"{self.file_path.as_posix()}|{kind.value}|{qname}|{span}|{slice_hash}"
+        base = f"{self.relative_file_path.as_posix()}|{kind.value}|{qname}|{span}|{slice_hash}"
         return sha1_text(base)
 
     def mk_node(
@@ -228,7 +228,7 @@ class NodeBuilder(BaseNodeBuilder):
             kind=kind,
             qname=qname,
             name=name,
-            file=str(self.file_path),
+            file=str(self.relative_file_path),
             language=self.language,
             span=span,
             hash=slice_hash,

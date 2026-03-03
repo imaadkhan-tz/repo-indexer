@@ -40,6 +40,7 @@ class TypeScriptASTVisitor(BaseASTVisitor):
         export_tracker: 'ExportTracker',
         module_path: str,
         detectors: List[Any] = None,
+        repo_root: Optional[Path] = None,
     ):
         """
         Initialize the AST visitor.
@@ -53,8 +54,9 @@ class TypeScriptASTVisitor(BaseASTVisitor):
             export_tracker: Tracker for exports
             module_path: Module path for qualified names
             detectors: List of issue detectors
+            repo_root: Repository root for computing relative paths
         """
-        super().__init__(file_path, source)
+        super().__init__(file_path, source, repo_root=repo_root)
         self.source = source
         self.node_builder = node_builder
         self.edge_builder = edge_builder
@@ -155,7 +157,7 @@ class TypeScriptASTVisitor(BaseASTVisitor):
         self._enrich_detector_metadata(ts_node, entity)
 
         context = {
-            "file": str(self.file_path),
+            "file": str(self.relative_file_path),
             "span": entity.span,
             "entity_id": entity.id,
             "qname": entity.qname,
@@ -816,7 +818,7 @@ class TypeScriptASTVisitor(BaseASTVisitor):
             owner_id=func_node.id,
             owner_kind=NodeKind.FUNCTION,
             owner_qname=qname,
-            file=str(self.file_path),
+            file=str(self.relative_file_path),
             code=code,
             docstring=docstring or "",
         )
@@ -1041,7 +1043,7 @@ class TypeScriptASTVisitor(BaseASTVisitor):
             owner_id=class_node.id,
             owner_kind=NodeKind.CLASS,
             owner_qname=qname,
-            file=str(self.file_path),
+            file=str(self.relative_file_path),
             code=code,
             docstring=docstring or "",
         )
@@ -1192,7 +1194,7 @@ class TypeScriptASTVisitor(BaseASTVisitor):
             owner_id=method_node.id,
             owner_kind=NodeKind.METHOD,
             owner_qname=qname,
-            file=str(self.file_path),
+            file=str(self.relative_file_path),
             code=code,
             docstring=docstring or "",
         )
@@ -1760,7 +1762,7 @@ class TypeScriptASTVisitor(BaseASTVisitor):
             owner_id=interface_node.id,
             owner_kind=NodeKind.INTERFACE,
             owner_qname=qname,
-            file=str(self.file_path),
+            file=str(self.relative_file_path),
             code=code,
             docstring=docstring or "",
         )
@@ -1924,7 +1926,7 @@ class TypeScriptASTVisitor(BaseASTVisitor):
             owner_id=type_node.id,
             owner_kind=NodeKind.TYPE_ALIAS,
             owner_qname=qname,
-            file=str(self.file_path),
+            file=str(self.relative_file_path),
             code=code,
             docstring=docstring or "",
         )
@@ -2043,7 +2045,7 @@ class TypeScriptASTVisitor(BaseASTVisitor):
             owner_id=enum_node.id,
             owner_kind=NodeKind.ENUM,
             owner_qname=qname,
-            file=str(self.file_path),
+            file=str(self.relative_file_path),
             code=code,
             docstring=docstring or "",
         )
@@ -2139,7 +2141,7 @@ class TypeScriptASTVisitor(BaseASTVisitor):
             owner_id=ns_node.id,
             owner_kind=NodeKind.NAMESPACE,
             owner_qname=qname,
-            file=str(self.file_path),
+            file=str(self.relative_file_path),
             code=code,
             docstring=docstring or "",
         )

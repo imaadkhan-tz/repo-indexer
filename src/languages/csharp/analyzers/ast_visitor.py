@@ -54,9 +54,9 @@ class CsharpASTVisitor(BaseASTVisitor):
             issue_detectors: Optional list of issue detector instances
             detect_issues: Whether to run issue detection
         """
-        # Initialize BaseASTVisitor
-        BaseASTVisitor.__init__(self, file_path, source)
-        
+        # Initialize BaseASTVisitor with repo_root for relative path computation
+        BaseASTVisitor.__init__(self, file_path, source, repo_root=repo_root)
+
         self.repo_root = repo_root
         self.node_builder = node_builder
         self.edge_builder = edge_builder
@@ -138,7 +138,7 @@ class CsharpASTVisitor(BaseASTVisitor):
             return
 
         context = {
-            "file": str(self.file_path),
+            "file": str(self.relative_file_path),
             "span": entity.span,
             "entity_id": entity.id,
             "qname": entity.qname,

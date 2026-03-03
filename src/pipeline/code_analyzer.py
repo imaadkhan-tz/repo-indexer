@@ -290,6 +290,7 @@ class CodeAnalyzer:
         files: List[Dict[str, Any]],
         detect_issues: bool = False,
         repo_namespace: Optional[str] = None,
+        task_id: Optional[str] = None,
     ) -> GraphBuilder:
         """
         Analyze a repository using two-pass approach.
@@ -308,9 +309,9 @@ class CodeAnalyzer:
         """
         namespace = repo_namespace or str(repo_path)
         builder = GraphBuilder(repo_namespace=namespace)
-        
+
         # Create REPOSITORY root node (like poc-ref)
-        self._add_repository_node(builder, repo_path, namespace)
+        self._add_repository_node(builder, repo_path, namespace, task_id=task_id)
 
         # Pre-scan tsconfig.json files for monorepo support
         tsconfig_map = self._scan_tsconfigs(repo_path)
@@ -334,6 +335,7 @@ class CodeAnalyzer:
                 detect_issues=detect_issues,
                 pass_number=1,
                 tsconfig_map=tsconfig_map,
+                task_id=task_id,
             )
 
         logger.info(f"Pass 1 complete: {builder.get_symbol_table_size()} symbols in global table")
@@ -363,23 +365,25 @@ class CodeAnalyzer:
         builder: GraphBuilder,
         repo_path: Path,
         repo_namespace: str,
+        task_id: Optional[str] = None,
     ) -> None:
         """
         Add a REPOSITORY root node to the graph.
-        
+
         Creates a top-level repository node that serves as the root
         of the code graph.
-        
+
         Args:
             builder: Graph builder to add the node to
             repo_path: Path to the repository
             repo_namespace: Repository namespace/URL
+            task_id: Task UUID string for per-task isolation
         """
         repo_name = repo_path.name
         repo_url = repo_namespace
-        
-        # Create repository node
-        repo_id = sha1_text(f"REPOSITORY|{repo_url}")
+
+        # Create repository node — include task_id in hash for per-task isolation
+        repo_id = sha1_text(f"REPOSITORY|{repo_url}|{task_id}")
         repo_node = NodeInfo(
             id=repo_id,
             kind=NodeKind.REPOSITORY,
@@ -390,7 +394,6 @@ class CodeAnalyzer:
             hash="",
             metadata={
                 "repo_url": repo_url,
-                "repo_path": str(repo_path),
             }
         )
         
@@ -413,6 +416,7 @@ class CodeAnalyzer:
         detect_issues: bool,
         pass_number: int,
         tsconfig_map: Optional[Dict[str, Any]] = None,
+        task_id: Optional[str] = None,
     ) -> None:
         """
         Analyze files of a specific language.
@@ -425,6 +429,7 @@ class CodeAnalyzer:
             detect_issues: Whether to detect issues
             pass_number: Which pass we're on (1 or 2)
             tsconfig_map: Directory-to-TsConfig map for per-file tsconfig resolution
+            task_id: Task UUID string for per-task isolation
         """
         logger.info(f"Analyzing {len(files)} {language} files (pass {pass_number})...")
 
@@ -435,7 +440,7 @@ class CodeAnalyzer:
             logger.debug(f"Using {len(detectors)} detectors for {language}")
 
         # Get repository node ID for CONTAINS edges
-        repo_id = sha1_text(f"REPOSITORY|{builder.repo_namespace}")
+        repo_id = sha1_text(f"REPOSITORY|{builder.repo_namespace}|{task_id}")
 
         # Build per-repo project structure for Java (once, not per-file)
         java_project = None

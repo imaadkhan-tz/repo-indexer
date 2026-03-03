@@ -369,6 +369,7 @@ class IndexingPipeline:
             files=file_info_list,
             detect_issues=True,
             repo_namespace=task.repo_url,
+            task_id=str(self.task_id),
         )
         
         analysis_time = time.time() - start_time

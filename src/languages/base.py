@@ -132,21 +132,29 @@ class BaseLanguageAnalyzer(ABC):
 class BaseASTVisitor(ABC):
     """
     Base class for AST (Abstract Syntax Tree) visitors.
-    
+
     AST visitors traverse the parsed syntax tree and extract
     information about code entities and their relationships.
     """
 
-    def __init__(self, file_path: Path, source: str):
+    def __init__(self, file_path: Path, source: str, repo_root: Optional[Path] = None):
         """
         Initialize the AST visitor.
-        
+
         Args:
-            file_path: Path to the file being visited
+            file_path: Path to the file being visited (absolute, kept for I/O)
             source: Source code content
+            repo_root: Repository root for computing relative paths
         """
         self.file_path = file_path
         self.source_lines = source.splitlines(keepends=True)
+        if repo_root:
+            try:
+                self.relative_file_path = file_path.relative_to(repo_root)
+            except ValueError:
+                self.relative_file_path = file_path
+        else:
+            self.relative_file_path = file_path
 
     @abstractmethod
     def visit(self, node: Any) -> None:
@@ -172,20 +180,28 @@ class BaseASTVisitor(ABC):
 class BaseNodeBuilder(ABC):
     """
     Base class for building code entity nodes.
-    
+
     Node builders are responsible for creating structured representations
     of code entities (modules, classes, functions, variables, etc.) with
     all necessary metadata.
     """
 
-    def __init__(self, file_path: Path):
+    def __init__(self, file_path: Path, repo_root: Optional[Path] = None):
         """
         Initialize the node builder.
-        
+
         Args:
-            file_path: Path to the file being analyzed
+            file_path: Path to the file being analyzed (absolute, kept for I/O)
+            repo_root: Repository root for computing relative paths
         """
         self.file_path = file_path
+        if repo_root:
+            try:
+                self.relative_file_path = file_path.relative_to(repo_root)
+            except ValueError:
+                self.relative_file_path = file_path
+        else:
+            self.relative_file_path = file_path
         self.nodes: Dict[str, NodeInfo] = {}
         self.symbol_table: Dict[str, NodeInfo] = {}
         self.global_symbol_table: Dict[str, NodeInfo] = {}

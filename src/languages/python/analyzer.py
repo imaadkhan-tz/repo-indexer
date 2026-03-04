@@ -156,7 +156,7 @@ class PythonAnalyzer(BaseLanguageAnalyzer):
         # Create file and module nodes
         self.file_node = self.node_builder.mk_node(
             kind=NodeKind.FILE,
-            qname=str(self.file_path),
+            qname=str(self.node_builder.relative_file_path),
             name=self.file_path.name,
             node=None,
             lines=len(self.source.splitlines()),

@@ -183,7 +183,7 @@ class JavaAnalyzer(BaseLanguageAnalyzer):
         # Create FILE node
         file_node = self.node_builder.mk_node(
             kind=NodeKind.FILE,
-            qname=str(self.file_path),
+            qname=str(self.node_builder.relative_file_path),
             name=self.file_path.name,
             node=None,
             lines=len(self.source.splitlines()),
@@ -191,7 +191,7 @@ class JavaAnalyzer(BaseLanguageAnalyzer):
         self.node_builder.ensure_node(file_node)
 
         # Create MODULE node (represents the Java compilation unit / package)
-        module_qname = self.package_name or str(self.file_path)
+        module_qname = self.package_name or str(self.node_builder.relative_file_path)
         module_node = self.node_builder.mk_node(
             kind=NodeKind.MODULE,
             qname=module_qname,

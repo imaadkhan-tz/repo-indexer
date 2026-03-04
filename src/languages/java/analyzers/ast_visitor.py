@@ -43,7 +43,7 @@ class JavaASTVisitor(BaseASTVisitor):
         issue_detectors: Optional[List] = None,
         detect_issues: bool = False,
     ):
-        BaseASTVisitor.__init__(self, file_path, source)
+        BaseASTVisitor.__init__(self, file_path, source, repo_root=repo_root)
 
         self.repo_root = repo_root
         self.node_builder = node_builder
@@ -279,7 +279,7 @@ class JavaASTVisitor(BaseASTVisitor):
             return
 
         context = {
-            "file": str(self.file_path),
+            "file": str(self.relative_file_path),
             "span": entity.span,
             "entity_id": entity.id,
             "qname": entity.qname,

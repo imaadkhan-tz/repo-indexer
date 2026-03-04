@@ -106,18 +106,18 @@ class CsharpAnalyzer(BaseLanguageAnalyzer):
         # Create file node
         file_node = self.node_builder.mk_node(
             kind=NodeKind.FILE,
-            qname=str(self.file_path),
+            qname=str(self.node_builder.relative_file_path),
             name=self.file_path.name,
             node=None, # Tree-sitter root node doesn't map perfectly to file node span sometimes
             lines=len(self.source.splitlines())
         )
         self.node_builder.ensure_node(file_node)
-        
+
         # Create module node (conceptually the file/assembly for now)
         # In C#, modules are assemblies, but for graph purposes we can treat file as module container
         # or just use namespace nodes. For consistency with Python analyzer, let's create a "Module" node
         # representing the file's primary namespace or just the file itself as a container.
-        module_qname = str(self.file_path) # Simplified
+        module_qname = str(self.node_builder.relative_file_path)  # Simplified
         module_node = self.node_builder.mk_node(
             kind=NodeKind.MODULE,
             qname=module_qname,

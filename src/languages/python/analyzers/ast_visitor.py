@@ -58,9 +58,9 @@ class PythonASTVisitor(BaseASTVisitor, ast.NodeVisitor):
             detect_issues: Whether to run issue detection
             issue_detectors: Optional list of issue detector instances
         """
-        # Initialize BaseASTVisitor
-        BaseASTVisitor.__init__(self, file_path, source)
-        
+        # Initialize BaseASTVisitor with repo_root for relative path computation
+        BaseASTVisitor.__init__(self, file_path, source, repo_root=repo_root)
+
         self.repo_root = repo_root
         self.module_qname = module_qname
         self.node_builder = node_builder
@@ -274,7 +274,7 @@ class PythonASTVisitor(BaseASTVisitor, ast.NodeVisitor):
             return
 
         context = {
-            "file": str(self.file_path),
+            "file": str(self.relative_file_path),
             "span": entity.span,
             "entity_id": entity.id,
             "qname": entity.qname,

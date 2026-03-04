@@ -259,7 +259,7 @@ class TypeScriptAnalyzer(BaseLanguageAnalyzer):
             root_node: Tree-sitter root node
         """
         # Create FILE node
-        file_qname = str(self.file_path)
+        file_qname = str(self.node_builder.relative_file_path)
         file_node = self.node_builder.mk_node(
             kind=NodeKind.FILE,
             qname=file_qname,
@@ -301,6 +301,7 @@ class TypeScriptAnalyzer(BaseLanguageAnalyzer):
             export_tracker=self.export_tracker,
             module_path=self.module_path,
             detectors=self.detectors if self.detect_issues else [],
+            repo_root=self.repo_root,
         )
 
         # Visit the AST
@@ -386,6 +387,7 @@ class TypeScriptAnalyzer(BaseLanguageAnalyzer):
             export_tracker=export_tracker,
             module_path=self.module_path,
             detectors=[],
+            repo_root=self.repo_root,
         )
 
         # Visit the AST to extract exports

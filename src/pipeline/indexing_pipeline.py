@@ -522,7 +522,7 @@ class IndexingPipeline:
             # Get code snippet from content node if available
             code_snippet = None
             if content:
-                code_snippet = content.code if content.code else None
+                code_snippet = content.code[:20000] if content.code else None
             
             node = IndexingTaskNode(
                 task_id=self.task_id,

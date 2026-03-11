@@ -94,8 +94,8 @@ class WorkspaceService:
                 Workspace.is_deleted == False
             )
         )
-        result = await session.execute(query)
-        return result.scalar_one_or_none()
+        result = await session.exec(query)
+        return result.one_or_none()
 
     async def get_workspace(
         self,
@@ -120,8 +120,8 @@ class WorkspaceService:
                     Workspace.is_deleted == False
                 )
             )
-            result = await session.execute(query)
-            return result.scalar_one_or_none()
+            result = await session.exec(query)
+            return result.one_or_none()
 
     async def list_workspaces(
         self,
@@ -161,8 +161,8 @@ class WorkspaceService:
 
             # Count query
             count_query = select(func.count(Workspace.id)).where(and_(*conditions))
-            count_result = await session.execute(count_query)
-            total = count_result.scalar_one()
+            count_result = await session.exec(count_query)
+            total = count_result.one()
 
             # Data query with pagination
             offset = (page - 1) * limit
@@ -174,8 +174,8 @@ class WorkspaceService:
                 .offset(offset)
             )
 
-            result = await session.execute(query)
-            workspaces = list(result.scalars().all())
+            result = await session.exec(query)
+            workspaces = list(result.all())
 
             return workspaces, total
 
@@ -213,8 +213,8 @@ class WorkspaceService:
                     Workspace.is_deleted == False
                 )
             )
-            result = await session.execute(query)
-            workspace = result.scalar_one_or_none()
+            result = await session.exec(query)
+            workspace = result.one_or_none()
 
             if not workspace:
                 raise ValueError(f"Workspace {workspace_id} not found")
@@ -273,8 +273,8 @@ class WorkspaceService:
                     Workspace.is_deleted == False
                 )
             )
-            result = await session.execute(query)
-            workspace = result.scalar_one_or_none()
+            result = await session.exec(query)
+            workspace = result.one_or_none()
 
             if not workspace:
                 return False
@@ -288,8 +288,8 @@ class WorkspaceService:
                     WorkspaceRepository.is_deleted == False
                 )
             )
-            wr_result = await session.execute(wr_query)
-            for wr in wr_result.scalars().all():
+            wr_result = await session.exec(wr_query)
+            for wr in wr_result.all():
                 wr.is_deleted = True
                 wr.modified_on = now
                 session.add(wr)
@@ -332,8 +332,8 @@ class WorkspaceService:
                     Workspace.is_deleted == False
                 )
             )
-            workspace_result = await session.execute(workspace_query)
-            if not workspace_result.scalar_one_or_none():
+            workspace_result = await session.exec(workspace_query)
+            if not workspace_result.one_or_none():
                 raise ValueError(f"Workspace {workspace_id} not found")
 
             # Verify repository exists
@@ -344,8 +344,8 @@ class WorkspaceService:
                     Repository.is_deleted == False
                 )
             )
-            repo_result = await session.execute(repo_query)
-            if not repo_result.scalar_one_or_none():
+            repo_result = await session.exec(repo_query)
+            if not repo_result.one_or_none():
                 raise ValueError(f"Repository {repository_id} not found")
 
             # Check if already in workspace
@@ -356,8 +356,8 @@ class WorkspaceService:
                     WorkspaceRepository.is_deleted == False
                 )
             )
-            existing_result = await session.execute(existing_query)
-            if existing_result.scalar_one_or_none():
+            existing_result = await session.exec(existing_query)
+            if existing_result.one_or_none():
                 raise ValueError("Repository is already in this workspace")
 
             # Create relationship
@@ -399,8 +399,8 @@ class WorkspaceService:
                     Workspace.is_deleted == False
                 )
             )
-            workspace_result = await session.execute(workspace_query)
-            if not workspace_result.scalar_one_or_none():
+            workspace_result = await session.exec(workspace_query)
+            if not workspace_result.one_or_none():
                 return False
 
             # Find and delete relationship
@@ -411,8 +411,8 @@ class WorkspaceService:
                     WorkspaceRepository.is_deleted == False
                 )
             )
-            wr_result = await session.execute(wr_query)
-            wr = wr_result.scalar_one_or_none()
+            wr_result = await session.exec(wr_query)
+            wr = wr_result.one_or_none()
 
             if not wr:
                 return False
@@ -457,8 +457,8 @@ class WorkspaceService:
                     Workspace.is_deleted == False
                 )
             )
-            workspace_result = await session.execute(workspace_query)
-            if not workspace_result.scalar_one_or_none():
+            workspace_result = await session.exec(workspace_query)
+            if not workspace_result.one_or_none():
                 raise ValueError(f"Workspace {workspace_id} not found")
 
             # Count query
@@ -473,8 +473,8 @@ class WorkspaceService:
                     )
                 )
             )
-            count_result = await session.execute(count_query)
-            total = count_result.scalar_one()
+            count_result = await session.exec(count_query)
+            total = count_result.one()
 
             # Data query with pagination
             offset = (page - 1) * limit
@@ -493,8 +493,8 @@ class WorkspaceService:
                 .offset(offset)
             )
 
-            result = await session.execute(query)
-            repositories = list(result.scalars().all())
+            result = await session.exec(query)
+            repositories = list(result.all())
 
             return repositories, total
 
@@ -528,8 +528,8 @@ class WorkspaceService:
                 .order_by(Workspace.name)
             )
 
-            result = await session.execute(query)
-            return list(result.scalars().all())
+            result = await session.exec(query)
+            return list(result.all())
 
     async def get_repository_count(
         self,
@@ -558,8 +558,8 @@ class WorkspaceService:
                     )
                 )
             )
-            result = await session.execute(query)
-            return result.scalar_one()
+            result = await session.exec(query)
+            return result.one()
 
     async def get_workspace_token(
         self,

@@ -69,6 +69,28 @@ class Settings(BaseSettings):
     github_api_max_retries: int = Field(alias="GITHUB_API_MAX_RETRIES", default=3, ge=0, le=10)
     github_sync_batch_size: int = Field(alias="GITHUB_SYNC_BATCH_SIZE", default=100, ge=10, le=100)
 
+    # Diff-based re-indexing
+    incremental_indexing_enabled: bool = Field(
+        alias="INCREMENTAL_INDEXING_ENABLED",
+        default=True,
+        description="When True, enables diff-based incremental re-indexing. "
+                    "When False, every indexing request does a full index from scratch."
+    )
+    auto_full_reindex_enabled: bool = Field(
+        alias="AUTO_FULL_REINDEX_ENABLED",
+        default=False,
+        description="When True, auto full re-index after max_incremental_depth runs. "
+                    "When False, incremental indexing chains indefinitely."
+    )
+    max_incremental_depth: int = Field(
+        alias="MAX_INCREMENTAL_DEPTH",
+        default=5,
+        ge=1,
+        le=50,
+        description="Max chained incremental runs before auto full re-index. "
+                    "Only enforced when auto_full_reindex_enabled is True."
+    )
+
     # Logging
     log_level: str = Field(alias="LOG_LEVEL", default="INFO")
 

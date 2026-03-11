@@ -3,10 +3,12 @@ Entity models package.
 """
 from .base import BaseEntityMixin
 from .indexing_task import IndexingTask, IndexingTaskStatus
-from .indexing_task_file import IndexingTaskFile, FileProcessingStatus
+from .indexing_task_file import IndexingTaskFile, FileProcessingStatus, FileChangeStatus
+from .indexing_task_file_dependency import IndexingTaskFileDependency
 from .indexing_task_node import IndexingTaskNode
 from .indexing_task_edge import IndexingTaskEdge
 from .indexing_task_issue import IndexingTaskIssue, IssueSeverity
+from .embedding_cache import EmbeddingCacheEntry
 
 # GitHub Integration entities
 from .user_settings import UserSettings
@@ -21,6 +23,8 @@ __all__ = [
     "IndexingTaskStatus",
     "IndexingTaskFile",
     "FileProcessingStatus",
+    "FileChangeStatus",
+    "IndexingTaskFileDependency",
     "IndexingTaskNode",
     "IndexingTaskEdge",
     "IndexingTaskIssue",
@@ -34,4 +38,5 @@ __all__ = [
     "Repository",
     "RepositorySourceType",
     "WorkspaceRepository",
+    "EmbeddingCacheEntry",
 ]

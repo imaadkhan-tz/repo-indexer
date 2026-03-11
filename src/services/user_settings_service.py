@@ -38,8 +38,8 @@ class UserSettingsService:
                     UserSettings.is_deleted == False
                 )
             )
-            result = await session.execute(query)
-            settings = result.scalar_one_or_none()
+            result = await session.exec(query)
+            settings = result.one_or_none()
 
             if settings:
                 return settings
@@ -73,8 +73,8 @@ class UserSettingsService:
                     UserSettings.is_deleted == False
                 )
             )
-            result = await session.execute(query)
-            return result.scalar_one_or_none()
+            result = await session.exec(query)
+            return result.one_or_none()
 
     async def update_global_token(
         self,
@@ -113,8 +113,8 @@ class UserSettingsService:
                     UserSettings.is_deleted == False
                 )
             )
-            result = await session.execute(query)
-            settings = result.scalar_one_or_none()
+            result = await session.exec(query)
+            settings = result.one_or_none()
 
             if not settings:
                 settings = UserSettings(
@@ -191,8 +191,8 @@ class UserSettingsService:
                     UserSettings.is_deleted == False
                 )
             )
-            result = await session.execute(query)
-            settings = result.scalar_one_or_none()
+            result = await session.exec(query)
+            settings = result.one_or_none()
 
             if not settings:
                 settings = UserSettings(

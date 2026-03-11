@@ -126,7 +126,7 @@ def create_app() -> FastAPI:
         return {
             "status": "healthy",
             "service": "indexer-service",
-            "version": "1.0.0",
+            "version": __version__,
         }
     
     # Worker status endpoint

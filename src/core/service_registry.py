@@ -8,6 +8,7 @@ import logging
 from typing import Optional
 
 from ..embedding.embedder import Embedder, EMBEDDINGS_AVAILABLE
+from ..embedding.cached_embedder import CachedEmbedder
 from ..pipeline.storage_sync import Neo4jSync, QdrantSync
 from ..utils.settings import settings
 from ..utils.encryption import token_encryption
@@ -53,12 +54,13 @@ class ServiceRegistry:
         # Initialize embedder if available
         if EMBEDDINGS_AVAILABLE:
             try:
-                cls._embedder = Embedder(
+                raw_embedder = Embedder(
                     model_name=settings.embedding_model or "all-MiniLM-L6-v2",
                     device=None,  # Auto-detect
                     normalize=True,
                 )
-                logger.info(f"Embedder initialized: {cls._embedder}")
+                cls._embedder = CachedEmbedder(raw_embedder)
+                logger.info(f"Embedder initialized with cache: {cls._embedder}")
             except Exception as e:
                 logger.warning(f"Failed to initialize embedder: {e}")
                 cls._embedder = None

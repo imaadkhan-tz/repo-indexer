@@ -110,8 +110,8 @@ class Neo4jSync:
                     IndexingTaskNode.pushed_to_neo4j == False
                 )
             )
-            result = await session.execute(count_query)
-            total_nodes = len(list(result.scalars().all()))
+            result = await session.exec(count_query)
+            total_nodes = len(list(result.all()))
         
         with tqdm(total=total_nodes, desc="Syncing nodes to Neo4j", unit="node") as pbar:
             while True:
@@ -124,8 +124,8 @@ class Neo4jSync:
                         )
                     ).limit(batch_size)
                     
-                    result = await session.execute(query)
-                    nodes = list(result.scalars().all())
+                    result = await session.exec(query)
+                    nodes = list(result.all())
                     
                     if not nodes:
                         break
@@ -258,8 +258,8 @@ class Neo4jSync:
                     IndexingTaskEdge.pushed_to_neo4j == False
                 )
             )
-            result = await session.execute(count_query)
-            total_edges = len(list(result.scalars().all()))
+            result = await session.exec(count_query)
+            total_edges = len(list(result.all()))
         
         with tqdm(total=total_edges, desc="Syncing edges to Neo4j", unit="edge") as pbar:
             while True:
@@ -272,8 +272,8 @@ class Neo4jSync:
                         )
                     ).limit(batch_size)
                     
-                    result = await session.execute(query)
-                    edges = list(result.scalars().all())
+                    result = await session.exec(query)
+                    edges = list(result.all())
                     
                     if not edges:
                         break
@@ -381,6 +381,135 @@ class Neo4jSync:
 
         return await loop.run_in_executor(None, do_clear)
     
+    async def validate_graph_integrity(self, task_id: UUID) -> dict:
+        """
+        Validate Neo4j graph integrity after sync.
+        Returns counts of issues found.
+        """
+        loop = asyncio.get_event_loop()
+        task_id_str = str(task_id)
+
+        def do_validate():
+            driver = self._get_driver()
+            issues = {}
+
+            with driver.session(database=settings.neo4j_database) as session:
+                # Check for dangling edges (edges where target doesn't belong to this task)
+                result = session.run("""
+                    MATCH (a:Node {task_id: $task_id})-[r]->(b)
+                    WHERE b.task_id IS NULL OR b.task_id <> $task_id
+                    RETURN count(r) as dangling_edges
+                """, {"task_id": task_id_str})
+                record = result.single()
+                issues["dangling_edges"] = record["dangling_edges"] if record else 0
+
+                # Check for orphaned nodes (no relationships at all)
+                result = session.run("""
+                    MATCH (n:Node {task_id: $task_id})
+                    WHERE NOT (n)--()
+                    RETURN count(n) as orphaned_nodes
+                """, {"task_id": task_id_str})
+                record = result.single()
+                issues["orphaned_nodes"] = record["orphaned_nodes"] if record else 0
+
+            return issues
+
+        return await loop.run_in_executor(None, do_validate)
+
+    async def repair_dangling_edges(self, task_id: UUID) -> int:
+        """Delete edges pointing to nodes outside this task. Returns count deleted."""
+        loop = asyncio.get_event_loop()
+        task_id_str = str(task_id)
+
+        def do_repair():
+            driver = self._get_driver()
+            with driver.session(database=settings.neo4j_database) as session:
+                result = session.run("""
+                    MATCH (a:Node {task_id: $task_id})-[r]->(b)
+                    WHERE b.task_id IS NULL OR b.task_id <> $task_id
+                    DELETE r
+                    RETURN count(r) as deleted
+                """, {"task_id": task_id_str})
+                record = result.single()
+                return record["deleted"] if record else 0
+
+        return await loop.run_in_executor(None, do_repair)
+
+    async def clear_task_files(self, task_id: UUID, file_paths: List[str]) -> int:
+        """
+        Delete Neo4j nodes for specific files within a task (batched).
+        file_paths are relative paths matching what's stored in Neo4j.
+        Uses the node_file_path index for efficient lookups.
+        """
+        loop = asyncio.get_event_loop()
+        task_id_str = str(task_id)
+
+        def do_clear():
+            driver = self._get_driver()
+
+            with driver.session(database=settings.neo4j_database) as session:
+                result = session.run(
+                    """
+                    UNWIND $file_paths AS fp
+                    MATCH (n:Node {task_id: $task_id, file_path: fp})
+                    WITH n, n.id AS nid
+                    DETACH DELETE n
+                    RETURN count(nid) as deleted
+                    """,
+                    {"task_id": task_id_str, "file_paths": file_paths}
+                )
+                record = result.single()
+                return record["deleted"] if record else 0
+
+        return await loop.run_in_executor(None, do_clear)
+
+    async def retag_unchanged_nodes(
+        self,
+        old_task_id: UUID,
+        new_task_id: UUID,
+        changed_file_paths: List[str],
+    ) -> int:
+        """
+        Re-tag unchanged nodes from old_task_id to new_task_id in-place.
+        Nodes belonging to changed_file_paths are excluded (they'll be deleted separately).
+        """
+        loop = asyncio.get_event_loop()
+        old_str = str(old_task_id)
+        new_str = str(new_task_id)
+
+        def do_retag():
+            driver = self._get_driver()
+
+            with driver.session(database=settings.neo4j_database) as session:
+                if changed_file_paths:
+                    result = session.run(
+                        """
+                        MATCH (n:Node {task_id: $old_task_id})
+                        WHERE NOT n.file_path IN $changed_file_paths
+                        SET n.task_id = $new_task_id
+                        RETURN count(n) as updated
+                        """,
+                        {
+                            "old_task_id": old_str,
+                            "new_task_id": new_str,
+                            "changed_file_paths": changed_file_paths,
+                        }
+                    )
+                else:
+                    # No changed files — retag everything
+                    result = session.run(
+                        """
+                        MATCH (n:Node {task_id: $old_task_id})
+                        SET n.task_id = $new_task_id
+                        RETURN count(n) as updated
+                        """,
+                        {"old_task_id": old_str, "new_task_id": new_str}
+                    )
+                record = result.single()
+                return record["updated"] if record else 0
+
+        return await loop.run_in_executor(None, do_retag)
+
     def close(self):
         """Close the Neo4j driver."""
         if self._driver:
@@ -483,8 +612,8 @@ class QdrantSync:
                     IndexingTaskNode.embedding_vector != None
                 )
             )
-            result = await session.execute(count_query)
-            total_vectors = len(list(result.scalars().all()))
+            result = await session.exec(count_query)
+            total_vectors = len(list(result.all()))
         
         with tqdm(total=total_vectors, desc="Syncing embeddings to Qdrant", unit="vector") as pbar:
             while True:
@@ -498,8 +627,8 @@ class QdrantSync:
                         )
                     ).limit(batch_size)
                     
-                    result = await session.execute(query)
-                    nodes = list(result.scalars().all())
+                    result = await session.exec(query)
+                    nodes = list(result.all())
                     
                     if not nodes:
                         break
@@ -632,6 +761,152 @@ class QdrantSync:
             logger.warning(f"Error clearing Qdrant task data: {e}")
             return 0
     
+    async def clear_task_files(self, task_id: UUID, file_paths: List[str]) -> int:
+        """
+        Delete Qdrant points for specific files within a task's collection.
+        Uses the file_path payload index for efficient filtering.
+        """
+        from qdrant_client.models import Filter, FieldCondition, MatchValue, MatchAny
+
+        client = self._get_client()
+        collection_name = self._get_collection_name(task_id)
+
+        try:
+            collections = client.get_collections().collections
+            if not any(c.name == collection_name for c in collections):
+                return 0
+
+            # Delete points matching any of the file paths
+            client.delete(
+                collection_name=collection_name,
+                points_selector=Filter(
+                    must=[
+                        FieldCondition(
+                            key="file_path",
+                            match=MatchAny(any=file_paths),
+                        ),
+                    ]
+                ),
+            )
+            logger.info(f"Deleted Qdrant points for {len(file_paths)} files in task {task_id}")
+            return len(file_paths)  # Approximate
+        except Exception as e:
+            logger.warning(f"Error clearing Qdrant file data: {e}")
+            return 0
+
+    async def retag_unchanged_points(
+        self,
+        old_task_id: UUID,
+        new_task_id: UUID,
+        changed_file_paths: List[str],
+    ) -> int:
+        """
+        Re-tag unchanged points by:
+        1. Renaming old collection to new collection name
+        2. Deleting points for changed files from the renamed collection
+        3. Updating task_id in payload for remaining points
+        """
+        from qdrant_client.models import Filter, FieldCondition, MatchValue, MatchAny
+
+        client = self._get_client()
+        old_collection = self._get_collection_name(old_task_id)
+        new_collection = self._get_collection_name(new_task_id)
+        new_task_str = str(new_task_id)
+
+        try:
+            collections = client.get_collections().collections
+            old_exists = any(c.name == old_collection for c in collections)
+            new_exists = any(c.name == new_collection for c in collections)
+
+            if not old_exists:
+                logger.warning(f"Old Qdrant collection {old_collection} not found for retag")
+                return 0
+
+            # If new collection already exists (crash recovery), delete it
+            if new_exists:
+                client.delete_collection(new_collection)
+
+            # Step 1: Copy collection by creating new + scrolling + re-uploading
+            # Qdrant doesn't support rename, so we update payload in-place on old collection
+            # then we'll use it as the new collection.
+            # Actually, the simplest approach: update task_id payload on old collection,
+            # delete changed files' points, then create an alias or just use collection
+            # naming to point to the right one.
+            #
+            # Since collection name encodes task_id, we need to create a new collection
+            # with the new name. Instead, let's just update payload on old collection
+            # for the unchanged points, then scroll them into the new collection.
+            #
+            # Simplest approach: scroll all unchanged points from old collection
+            # into new collection, skipping changed files.
+
+            # Get old collection info for vector config
+            old_info = client.get_collection(old_collection)
+            from qdrant_client.models import Distance, VectorParams, PayloadSchemaType, PointStruct
+
+            # Create new collection
+            self._ensure_collection(new_collection)
+
+            # Scroll unchanged points from old collection and re-upload to new
+            # Filter: NOT in changed file paths
+            offset = None
+            total_migrated = 0
+            batch_size = 500
+
+            while True:
+                scroll_result = client.scroll(
+                    collection_name=old_collection,
+                    limit=batch_size,
+                    offset=offset,
+                    with_payload=True,
+                    with_vectors=True,
+                )
+                points, next_offset = scroll_result
+
+                if not points:
+                    break
+
+                # Filter out changed files' points
+                unchanged_points = []
+                for point in points:
+                    fp = point.payload.get("file_path", "") if point.payload else ""
+                    if fp not in changed_file_paths:
+                        # Update task_id in payload
+                        new_payload = dict(point.payload) if point.payload else {}
+                        new_payload["task_id"] = new_task_str
+                        unchanged_points.append(
+                            PointStruct(
+                                id=point.id,
+                                vector=point.vector,
+                                payload=new_payload,
+                            )
+                        )
+
+                if unchanged_points:
+                    client.upsert(
+                        collection_name=new_collection,
+                        points=unchanged_points,
+                        wait=False,
+                    )
+                    total_migrated += len(unchanged_points)
+
+                if next_offset is None:
+                    break
+                offset = next_offset
+
+            # Delete old collection
+            client.delete_collection(old_collection)
+
+            logger.info(
+                f"Qdrant retag: migrated {total_migrated} unchanged points "
+                f"from {old_collection} to {new_collection}"
+            )
+            return total_migrated
+
+        except Exception as e:
+            logger.error(f"Error during Qdrant retag: {e}")
+            return 0
+
     def close(self):
         """Close the Qdrant client."""
         if self._client:

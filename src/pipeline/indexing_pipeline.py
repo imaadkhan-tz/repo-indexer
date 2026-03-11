@@ -14,7 +14,8 @@ import shutil
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Any
+from collections import deque
+from typing import Dict, List, Optional, Set, Tuple, Any
 from uuid import UUID
 from tqdm import tqdm
 
@@ -26,6 +27,8 @@ from ..entities import (
     IndexingTaskStatus,
     IndexingTaskFile,
     FileProcessingStatus,
+    FileChangeStatus,
+    IndexingTaskFileDependency,
     IndexingTaskNode,
     IndexingTaskEdge,
     IndexingTaskIssue,
@@ -156,10 +159,13 @@ class IndexingPipeline:
                 current_step="COMPLETED",
                 progress_percent=100,
             )
-            
+
+            # Clean up previous task's external data (safe — current task is COMPLETED)
+            await self._cleanup_previous_task_data()
+
             # Trigger agents analysis
             asyncio.create_task(self._trigger_agents_analysis())
-            
+
             # Update final statistics
             await self._update_final_stats()
             
@@ -236,7 +242,188 @@ class IndexingPipeline:
                 deleted_edges,
                 deleted_issues,
             )
-    
+
+    async def _load_previous_file_hashes(self, previous_task_id: UUID) -> Dict[str, str]:
+        """Load file_path -> file_hash mapping from a previous task."""
+        from sqlmodel import select
+        async with DbContext.get_session_async() as session:
+            query = select(
+                IndexingTaskFile.file_path,
+                IndexingTaskFile.file_hash,
+            ).where(
+                IndexingTaskFile.task_id == previous_task_id,
+                IndexingTaskFile.file_hash != None,
+                IndexingTaskFile.change_status != FileChangeStatus.DELETED.value,
+            )
+            result = await session.exec(query)
+            return {row.file_path: row.file_hash for row in result.all()}
+
+    @staticmethod
+    def _detect_renames(
+        previous_hashes: Dict[str, str],
+        current_hashes: Dict[str, str],
+    ) -> List[Tuple[str, str]]:
+        """
+        Detect file renames by matching content hashes.
+
+        If a file was DELETED and a NEW file has the same hash,
+        it's likely a rename.
+
+        Returns: List of (old_path, new_path) tuples
+        """
+        # Build reverse maps: hash → path (only for deleted / new files)
+        prev_by_hash: Dict[str, str] = {}
+        for path, hash_val in previous_hashes.items():
+            if path not in current_hashes:  # Only consider deleted files
+                prev_by_hash[hash_val] = path
+
+        curr_by_hash: Dict[str, str] = {}
+        for path, hash_val in current_hashes.items():
+            if path not in previous_hashes:  # Only consider new files
+                curr_by_hash[hash_val] = path
+
+        renames = []
+        for hash_val, old_path in prev_by_hash.items():
+            if hash_val in curr_by_hash:
+                new_path = curr_by_hash[hash_val]
+                renames.append((old_path, new_path))
+
+        return renames
+
+    @staticmethod
+    def _summarize_changes(file_records: List[IndexingTaskFile]) -> str:
+        """Summarize file change counts for logging."""
+        counts: Dict[str, int] = {}
+        for f in file_records:
+            status = f.change_status or "UNKNOWN"
+            counts[status] = counts.get(status, 0) + 1
+        return ", ".join(f"{k}: {v}" for k, v in sorted(counts.items()))
+
+    async def _load_previous_dependency_graph(
+        self,
+        previous_task_id: UUID,
+    ) -> Dict[str, Set[str]]:
+        """
+        Load the file-level dependency graph from the previous task.
+
+        Returns a reverse dependency map:
+          { target_file → set of files that import from it }
+
+        This is the reverse direction because we need to answer:
+        "If file X changed, which files are affected?"
+        """
+        from sqlmodel import select
+        async with DbContext.get_session_async() as session:
+            query = select(IndexingTaskFileDependency).where(
+                IndexingTaskFileDependency.task_id == previous_task_id,
+            )
+            result = await session.exec(query)
+            deps = list(result.all())
+
+        reverse_deps: Dict[str, Set[str]] = {}
+        for dep in deps:
+            if dep.target_file_path not in reverse_deps:
+                reverse_deps[dep.target_file_path] = set()
+            reverse_deps[dep.target_file_path].add(dep.source_file_path)
+
+        return reverse_deps
+
+    @staticmethod
+    def _expand_changed_set_transitively(
+        directly_changed: Set[str],
+        reverse_deps: Dict[str, Set[str]],
+    ) -> Set[str]:
+        """
+        Given a set of directly changed files and a reverse dependency map,
+        transitively expand to include all files that depend on changed files.
+
+        Uses BFS to avoid infinite loops in circular dependencies.
+
+        Returns:
+            The expanded set (includes the original directly_changed files).
+        """
+        expanded = set(directly_changed)
+        queue = deque(directly_changed)
+
+        while queue:
+            current = queue.popleft()
+            dependents = reverse_deps.get(current, set())
+            for dep in dependents:
+                if dep not in expanded:
+                    expanded.add(dep)
+                    queue.append(dep)
+
+        newly_added = expanded - directly_changed
+        if newly_added:
+            logger.info(
+                f"Dependency expansion: {len(directly_changed)} directly changed → "
+                f"{len(expanded)} total ({len(newly_added)} impacted by dependencies)"
+            )
+
+        return expanded
+
+    async def _extract_file_dependencies(self) -> None:
+        """
+        Extract file-level dependency graph from IMPORTS edges.
+
+        For each IMPORTS edge (source_node → target_node), look up which
+        files those nodes belong to. If they're in different files,
+        record a file dependency: source_file → target_file.
+        """
+        from sqlmodel import select
+
+        async with DbContext.get_session_async() as session:
+            # Build node_id → file_path mapping
+            node_query = select(
+                IndexingTaskNode.node_id,
+                IndexingTaskNode.file_path,
+            ).where(
+                IndexingTaskNode.task_id == self.task_id,
+                IndexingTaskNode.file_path != None,
+            )
+            result = await session.exec(node_query)
+            node_to_file = {row.node_id: row.file_path for row in result.all()}
+
+            # Get all IMPORTS edges
+            edge_query = select(IndexingTaskEdge).where(
+                IndexingTaskEdge.task_id == self.task_id,
+                IndexingTaskEdge.edge_type == EdgeType.IMPORTS.value,
+            )
+            result = await session.exec(edge_query)
+            import_edges = list(result.all())
+
+            # Build file-level dependencies (deduplicated)
+            seen: Set[Tuple[str, str]] = set()
+            dependencies = []
+
+            for edge in import_edges:
+                src_file = node_to_file.get(edge.source_node_id)
+                dst_file = node_to_file.get(edge.target_node_id)
+
+                if src_file and dst_file and src_file != dst_file:
+                    key = (src_file, dst_file)
+                    if key not in seen:
+                        seen.add(key)
+                        dependencies.append(
+                            IndexingTaskFileDependency(
+                                task_id=self.task_id,
+                                source_file_path=src_file,
+                                target_file_path=dst_file,
+                            )
+                        )
+
+            # Batch insert
+            batch_size = settings.db_batch_size
+            for i in range(0, len(dependencies), batch_size):
+                batch = dependencies[i:i + batch_size]
+                for dep in batch:
+                    session.add(dep)
+                await session.flush()
+
+            await session.commit()
+
+        logger.info(f"Extracted {len(dependencies)} file-level dependencies")
+
     async def _step_clone(self) -> None:
         """Step 1: Clone the repository."""
         logger.info(f"Cloning repository for task {self.task_id}")
@@ -257,49 +444,235 @@ class IndexingPipeline:
             task_id=str(self.task_id),
         )
         
-        # Update task with clone path
+        # Capture commit hash for future diffs
+        commit_hash = await self.git_ops.get_commit_hash(clone_path)
+
+        # Update task with clone path and commit hash
+        update_kwargs = {"clone_path": str(clone_path)}
+        if commit_hash:
+            update_kwargs["commit_hash"] = commit_hash
         await indexing_task_service.update_task_status(
             self.task_id,
             IndexingTaskStatus.CLONING,
-            clone_path=str(clone_path),
+            **update_kwargs,
         )
-        
-        logger.info(f"Repository cloned to {clone_path}")
+
+        logger.info(f"Repository cloned to {clone_path} (commit: {commit_hash or 'unknown'})")
     
+    async def _validate_previous_task_data(self, previous_task_id: UUID) -> bool:
+        """
+        Validate that the previous task has usable data for incremental indexing.
+        Returns True if data is sufficient, False if we should fall back to full index.
+        """
+        from sqlmodel import select, func
+
+        async with DbContext.get_session_async() as session:
+            file_count = await session.exec(
+                select(func.count()).select_from(IndexingTaskFile).where(
+                    IndexingTaskFile.task_id == previous_task_id,
+                )
+            )
+            files = file_count.first()
+
+            node_count = await session.exec(
+                select(func.count()).select_from(IndexingTaskNode).where(
+                    IndexingTaskNode.task_id == previous_task_id,
+                )
+            )
+            nodes = node_count.first()
+
+            if files == 0 or nodes == 0:
+                logger.warning(
+                    f"Previous task {previous_task_id} has insufficient data "
+                    f"(files={files}, nodes={nodes}). Falling back to full index."
+                )
+                return False
+
+            return True
+
+    async def _cleanup_partial_carry_forward(self) -> None:
+        """Remove any partially copied nodes/edges/issues for the current task."""
+        async with DbContext.get_session_async() as session:
+            await session.exec(
+                delete(IndexingTaskNode).where(
+                    IndexingTaskNode.task_id == self.task_id
+                )
+            )
+            await session.exec(
+                delete(IndexingTaskEdge).where(
+                    IndexingTaskEdge.task_id == self.task_id
+                )
+            )
+            await session.exec(
+                delete(IndexingTaskIssue).where(
+                    IndexingTaskIssue.task_id == self.task_id
+                )
+            )
+            await session.commit()
+
     async def _step_discover_files(self) -> None:
         """Step 2: Discover and register source files."""
         logger.info(f"Discovering files for task {self.task_id}")
-        
+
         await self._clear_existing_task_files()
-        
+
         task = await indexing_task_service.get_task(self.task_id)
         clone_path = Path(task.clone_path)
-        
+
+        # Validate previous task data before proceeding with incremental
+        if task.is_incremental and task.previous_task_id:
+            data_valid = await self._validate_previous_task_data(task.previous_task_id)
+            if not data_valid:
+                await indexing_task_service.update_task_status(
+                    self.task_id,
+                    IndexingTaskStatus.FILE_DISCOVERY,
+                    is_incremental=False,
+                    incremental_depth=0,
+                )
+                task.is_incremental = False
+                logger.info("Switched to full index due to missing previous task data")
+
         # Detect languages and find source files
         detected_files, detected_languages = await self.code_analyzer.discover_files(clone_path)
-        
-        # Prepare all file records for bulk insert
-        file_records = [
-            IndexingTaskFile(
-                task_id=self.task_id,
-                file_path=file_info["path"],
-                language=file_info["language"],
-                file_size=file_info.get("size"),
-                file_hash=file_info.get("hash"),
-                status=FileProcessingStatus.PENDING.value,
+
+        # If incremental, load previous file hashes for comparison
+        previous_hashes: Dict[str, str] = {}
+        if task.is_incremental and task.previous_task_id:
+            previous_hashes = await self._load_previous_file_hashes(task.previous_task_id)
+
+        # Build file records with change_status
+        file_records = []
+        current_paths = set()
+
+        for file_info in detected_files:
+            path = file_info["path"]
+            current_hash = file_info.get("hash")
+            current_paths.add(path)
+
+            # Determine change status
+            if not task.is_incremental:
+                change_status = FileChangeStatus.NEW.value
+            elif path not in previous_hashes:
+                change_status = FileChangeStatus.NEW.value
+            elif current_hash == previous_hashes[path]:
+                change_status = FileChangeStatus.UNCHANGED.value
+            else:
+                change_status = FileChangeStatus.MODIFIED.value
+
+            file_records.append(
+                IndexingTaskFile(
+                    task_id=self.task_id,
+                    file_path=path,
+                    language=file_info["language"],
+                    file_size=file_info.get("size"),
+                    file_hash=current_hash,
+                    status=FileProcessingStatus.PENDING.value,
+                    change_status=change_status,
+                )
             )
-            for file_info in detected_files
-        ]
-        
+
+        # Create DELETED records for files that existed before but don't now
+        if task.is_incremental:
+            for prev_path, prev_hash in previous_hashes.items():
+                if prev_path not in current_paths:
+                    file_records.append(
+                        IndexingTaskFile(
+                            task_id=self.task_id,
+                            file_path=prev_path,
+                            file_hash=prev_hash,
+                            status=FileProcessingStatus.SKIPPED.value,
+                            change_status=FileChangeStatus.DELETED.value,
+                        )
+                    )
+
+        # Detect file renames (deleted file + new file with same hash)
+        if task.is_incremental and previous_hashes:
+            current_hashes = {f.file_path: f.file_hash for f in file_records if f.file_hash}
+            renames = self._detect_renames(previous_hashes, current_hashes)
+            if renames:
+                rename_old_paths = {old for old, _ in renames}
+                rename_new_paths = {new for _, new in renames}
+                # Re-classify: DELETED → skip, NEW → RENAMED
+                for record in file_records:
+                    if record.file_path in rename_old_paths and record.change_status == FileChangeStatus.DELETED.value:
+                        # Remove the DELETED record by marking it SKIPPED (it's a rename source)
+                        record.change_status = FileChangeStatus.RENAMED.value
+                    elif record.file_path in rename_new_paths and record.change_status == FileChangeStatus.NEW.value:
+                        record.change_status = FileChangeStatus.RENAMED.value
+                        record.status = FileProcessingStatus.COMPLETED.value  # Skip re-parsing
+                logger.info(f"Detected {len(renames)} file renames: {renames}")
+
+        # Phase 2: Expand changed set using dependency graph
+        if task.is_incremental and task.previous_task_id:
+            directly_changed = {
+                f.file_path for f in file_records
+                if f.change_status in (FileChangeStatus.MODIFIED.value, FileChangeStatus.NEW.value)
+            }
+            deleted_files = {
+                f.file_path for f in file_records
+                if f.change_status == FileChangeStatus.DELETED.value
+            }
+
+            reverse_deps = await self._load_previous_dependency_graph(task.previous_task_id)
+
+            if reverse_deps:
+                must_reanalyze = self._expand_changed_set_transitively(
+                    directly_changed | deleted_files,
+                    reverse_deps,
+                )
+
+                for record in file_records:
+                    if (
+                        record.change_status == FileChangeStatus.UNCHANGED.value
+                        and record.file_path in must_reanalyze
+                    ):
+                        record.change_status = FileChangeStatus.MODIFIED.value
+                        record.impacted_by_dependency = True
+            else:
+                logger.warning(
+                    "No dependency graph found for previous task — "
+                    "falling back to Phase 1 behavior (no expansion)"
+                )
+
         # Bulk insert files in batches
-        from ..utils.settings import settings
         batch_size = settings.db_batch_size
         async with DbContext.get_session_async() as session:
             for i in tqdm(range(0, len(file_records), batch_size), desc="Registering files", unit="batch"):
                 batch = file_records[i:i + batch_size]
                 session.add_all(batch)
                 await session.commit()
-        
+
+        # Log change summary and collect metrics for incremental tasks
+        if task.is_incremental:
+            summary = self._summarize_changes(file_records)
+            logger.info(f"Incremental diff: {summary}")
+
+            # Collect incremental metrics
+            counts: Dict[str, int] = {}
+            for f in file_records:
+                status = f.change_status or "UNKNOWN"
+                counts[status] = counts.get(status, 0) + 1
+            dep_impacted = sum(1 for f in file_records if f.impacted_by_dependency)
+
+            metrics = {
+                "total_files": len(detected_files),
+                "unchanged_files": counts.get(FileChangeStatus.UNCHANGED.value, 0),
+                "modified_files": counts.get(FileChangeStatus.MODIFIED.value, 0),
+                "new_files": counts.get(FileChangeStatus.NEW.value, 0),
+                "deleted_files": counts.get(FileChangeStatus.DELETED.value, 0),
+                "renamed_files": counts.get(FileChangeStatus.RENAMED.value, 0),
+                "dependency_impacted_files": dep_impacted,
+                "files_re_analyzed": counts.get(FileChangeStatus.MODIFIED.value, 0)
+                    + counts.get(FileChangeStatus.NEW.value, 0),
+                "files_carried_forward": counts.get(FileChangeStatus.UNCHANGED.value, 0)
+                    + counts.get(FileChangeStatus.RENAMED.value, 0),
+            }
+            await indexing_task_service.update_task_status(
+                self.task_id,
+                IndexingTaskStatus.FILE_DISCOVERY,
+                incremental_metrics=metrics,
+            )
+
         # Update task with detected languages and file count
         await indexing_task_service.update_task_status(
             self.task_id,
@@ -308,42 +681,50 @@ class IndexingPipeline:
             total_files=len(detected_files),
             processed_files=0,
         )
-        
+
         logger.info(f"Discovered {len(detected_files)} files in {len(detected_languages)} languages")
     
     async def _step_parse_files(self) -> None:
         """
         Step 3: Parse files and extract code entities using two-pass analysis.
-        
+
         This uses the same approach as poc-ref:
         - Pass 1: Build global symbol table by analyzing all files
         - Pass 2: Resolve cross-file references using the symbol table
+
+        For incremental tasks, unchanged files are carried forward from the
+        previous task instead of being re-analyzed with tree-sitter.
         """
         logger.info(f"Parsing files for task {self.task_id}")
-        
+
         await self._clear_postgres_graph_data()
 
         task = await indexing_task_service.get_task(self.task_id)
         clone_path = Path(task.clone_path)
-        
+
+        if task.is_incremental and task.previous_task_id:
+            await self._parse_incremental(task, clone_path)
+        else:
+            await self._parse_full(task, clone_path)
+
+    async def _parse_full(self, task: IndexingTask, clone_path: Path) -> None:
+        """Full parse — existing behavior, no incremental logic."""
         # Get all files for this task
         files, _ = await indexing_task_service.get_task_files(
             self.task_id,
             status=FileProcessingStatus.PENDING.value,
             limit=10000,
         )
-        
+
         if not files:
             logger.warning("No files to parse")
             return
-        
+
         total_files = len(files)
         logger.info(f"Analyzing {total_files} files with two-pass approach...")
-        
+
         # Convert to format expected by analyze_repository
         file_info_list = []
-        file_record_map = {}  # Map path -> file record for status updates
-        
         for file_record in files:
             file_path = clone_path / file_record.file_path
             file_info_list.append({
@@ -351,8 +732,7 @@ class IndexingPipeline:
                 "absolute_path": str(file_path),
                 "language": file_record.language,
             })
-            file_record_map[file_record.file_path] = file_record
-        
+
         # Update progress before analysis
         await indexing_task_service.update_task_status(
             self.task_id,
@@ -360,9 +740,9 @@ class IndexingPipeline:
             progress_percent=25,
             processed_files=0,
         )
-        
+
         start_time = time.time()
-        
+
         # Run two-pass analysis (like poc-ref)
         builder = await self.code_analyzer.analyze_repository(
             repo_path=clone_path,
@@ -371,10 +751,10 @@ class IndexingPipeline:
             repo_namespace=task.repo_url,
             task_id=str(self.task_id),
         )
-        
+
         analysis_time = time.time() - start_time
         logger.info(f"Two-pass analysis completed in {analysis_time:.2f}s")
-        
+
         # Log analysis statistics
         stats = builder.get_statistics()
         logger.info(
@@ -382,17 +762,17 @@ class IndexingPipeline:
             f"{len(builder.edges)} edges, {len(builder.contents)} content nodes, "
             f"{len(builder.vectors)} vector nodes, {len(builder.issues)} issues"
         )
-        
+
         # Update progress to 50%
         await indexing_task_service.update_task_status(
             self.task_id,
             IndexingTaskStatus.PARSING,
             progress_percent=50,
         )
-        
+
         # Persist all results to database
         await self._persist_graph_builder_results(builder)
-        
+
         # Update all file records as completed
         for file_record in files:
             await self._update_file_status(
@@ -400,7 +780,7 @@ class IndexingPipeline:
                 FileProcessingStatus.COMPLETED,
                 processing_duration_ms=int(analysis_time * 1000 / total_files),
             )
-        
+
         # Final update
         await indexing_task_service.update_task_status(
             self.task_id,
@@ -408,11 +788,468 @@ class IndexingPipeline:
             processed_files=total_files,
             progress_percent=60,
         )
-        
+
         logger.info(
             f"Persisted {len(builder.nodes)} nodes, {len(builder.edges)} edges, "
             f"{len(builder.contents)} content nodes, {len(builder.vectors)} vectors"
         )
+
+    async def _parse_incremental(self, task: IndexingTask, clone_path: Path) -> None:
+        """
+        Incremental parsing:
+        1. Load previous task's nodes into the GraphBuilder symbol table
+        2. Only analyze files with change_status in (NEW, MODIFIED)
+        3. Carry forward nodes/edges/issues for UNCHANGED files
+        """
+        from sqlmodel import select
+        from ..core.models import NodeInfo, NodeKind
+        from ..core.models.base import Span
+        from ..core.utils import sha1_text
+
+        # Step 1: Get file change sets and carry forward unchanged data
+        try:
+            changed_files, unchanged_files = await self._get_file_change_sets()
+
+            logger.info(
+                f"Incremental parse: {len(changed_files)} files to analyze, "
+                f"{len(unchanged_files)} files to carry forward"
+            )
+
+            # Step 2: Carry forward unchanged nodes and populate symbol table
+            builder = GraphBuilder(repo_namespace=task.repo_url)
+
+            # Create REPOSITORY node for the current task first
+            # (needed before carry-forward so we can remap REPOSITORY edges)
+            from ..core.utils import sha1_text as _sha1
+            new_repo_id = _sha1(f"REPOSITORY|{task.repo_url}|{str(self.task_id)}")
+
+            # Get the previous REPOSITORY node id for edge remapping
+            old_repo_id = None
+            if task.previous_task_id:
+                old_repo_id = await self._get_previous_repo_node_id(task.previous_task_id)
+
+            # Load rename mapping (new_path → old_path) for carry-forward
+            rename_map = await self._get_rename_mapping()
+
+            # Carry forward unchanged nodes, edges, issues
+            carried_nodes = 0
+            carried_edges = 0
+            carried_issues = 0
+
+            if unchanged_files:
+                carried_nodes, carried_edges, carried_issues = await self._carry_forward_unchanged(
+                    previous_task_id=task.previous_task_id,
+                    unchanged_file_paths=unchanged_files,
+                    builder=builder,
+                    old_repo_id=old_repo_id,
+                    new_repo_id=new_repo_id,
+                    rename_map=rename_map,
+                )
+
+            logger.info(
+                f"Carried forward {carried_nodes} nodes, {carried_edges} edges, "
+                f"{carried_issues} issues from previous task"
+            )
+        except Exception as e:
+            logger.error(
+                f"Carry-forward failed: {e}. "
+                f"Cleaning up and falling back to full index."
+            )
+            await self._cleanup_partial_carry_forward()
+
+            await indexing_task_service.update_task_status(
+                self.task_id,
+                IndexingTaskStatus.PARSING,
+                is_incremental=False,
+                incremental_depth=0,
+            )
+            await self._parse_full(task, clone_path)
+            return
+
+        # Step 3: Analyze only changed files
+        changed_file_infos = await self._get_file_infos_for_paths(changed_files, clone_path)
+
+        await indexing_task_service.update_task_status(
+            self.task_id,
+            IndexingTaskStatus.PARSING,
+            progress_percent=25,
+            processed_files=0,
+        )
+
+        start_time = time.time()
+
+        if changed_file_infos:
+            builder = await self.code_analyzer.analyze_repository(
+                repo_path=clone_path,
+                files=changed_file_infos,
+                detect_issues=True,
+                repo_namespace=task.repo_url,
+                task_id=str(self.task_id),
+                existing_builder=builder,
+            )
+        else:
+            # No changed files — just add the REPOSITORY node to the builder
+            from ..core.models import NodeInfo as NI, NodeKind as NK
+            repo_node = NI(
+                id=new_repo_id,
+                kind=NK.REPOSITORY,
+                qname=task.repo_url,
+                name=task.repo_name,
+                file="",
+                language="",
+                hash="",
+                metadata={"repo_url": task.repo_url},
+            )
+            builder.add_analysis({new_repo_id: repo_node}, [], [], [], [])
+
+        analysis_time = time.time() - start_time
+        logger.info(f"Incremental analysis completed in {analysis_time:.2f}s")
+
+        # Update progress to 50%
+        await indexing_task_service.update_task_status(
+            self.task_id,
+            IndexingTaskStatus.PARSING,
+            progress_percent=50,
+        )
+
+        # Persist newly analyzed results to database
+        await self._persist_graph_builder_results(builder)
+
+        # Mark all file records appropriately
+        all_files, _ = await indexing_task_service.get_task_files(
+            self.task_id,
+            limit=10000,
+        )
+        total_files = len([f for f in all_files if f.change_status != FileChangeStatus.DELETED.value])
+        for file_record in all_files:
+            if file_record.change_status == FileChangeStatus.DELETED.value:
+                continue
+            await self._update_file_status(
+                file_record.id,
+                FileProcessingStatus.COMPLETED,
+            )
+
+        # Final update
+        await indexing_task_service.update_task_status(
+            self.task_id,
+            IndexingTaskStatus.PARSING,
+            processed_files=total_files,
+            progress_percent=60,
+        )
+
+        stats = builder.get_statistics()
+        logger.info(
+            f"Incremental results: {stats.get('nodes', 0)} new nodes analyzed, "
+            f"{carried_nodes} nodes carried forward"
+        )
+
+    async def _get_file_change_sets(self) -> Tuple[set, set]:
+        """Get sets of changed and unchanged file paths."""
+        from sqlmodel import select
+        async with DbContext.get_session_async() as session:
+            query = select(
+                IndexingTaskFile.file_path,
+                IndexingTaskFile.change_status,
+            ).where(
+                IndexingTaskFile.task_id == self.task_id,
+            )
+            result = await session.exec(query)
+            rows = result.all()
+
+        changed = set()
+        unchanged = set()
+        for row in rows:
+            if row.change_status in (FileChangeStatus.NEW.value, FileChangeStatus.MODIFIED.value):
+                changed.add(row.file_path)
+            elif row.change_status in (FileChangeStatus.UNCHANGED.value, FileChangeStatus.RENAMED.value):
+                unchanged.add(row.file_path)
+            # DELETED files are neither changed nor unchanged
+        return changed, unchanged
+
+    async def _get_rename_mapping(self) -> Dict[str, str]:
+        """
+        Build new_path → old_path mapping for renamed files.
+        Looks at RENAMED records: files with the same hash that were DELETED in previous
+        task and NEW in current task.
+        """
+        from sqlmodel import select
+        async with DbContext.get_session_async() as session:
+            query = select(
+                IndexingTaskFile.file_path,
+                IndexingTaskFile.file_hash,
+                IndexingTaskFile.change_status,
+            ).where(
+                IndexingTaskFile.task_id == self.task_id,
+                IndexingTaskFile.change_status == FileChangeStatus.RENAMED.value,
+            )
+            result = await session.exec(query)
+            renamed_records = result.all()
+
+        if not renamed_records:
+            return {}
+
+        # Group by hash to pair old_path (source, from previous task) with new_path
+        # RENAMED records come in pairs: one with old path, one with new path
+        # The one with old path was DELETED (prev_path not in current), the one with
+        # new path was NEW (not in previous). Both are marked RENAMED.
+        by_hash: Dict[str, List[Tuple[str, str]]] = {}
+        for row in renamed_records:
+            h = row.file_hash
+            if h not in by_hash:
+                by_hash[h] = []
+            by_hash[h].append((row.file_path, row.change_status))
+
+        # Load previous task's file paths to distinguish old vs new
+        task = await indexing_task_service.get_task(self.task_id)
+        if not task.previous_task_id:
+            return {}
+        prev_hashes = await self._load_previous_file_hashes(task.previous_task_id)
+
+        rename_map: Dict[str, str] = {}  # new_path → old_path
+        for hash_val, paths in by_hash.items():
+            old_path = None
+            new_path = None
+            for path, _ in paths:
+                if path in prev_hashes:
+                    old_path = path
+                else:
+                    new_path = path
+            if old_path and new_path:
+                rename_map[new_path] = old_path
+
+        return rename_map
+
+    async def _get_previous_repo_node_id(self, previous_task_id: UUID) -> Optional[str]:
+        """Get the REPOSITORY node_id from the previous task."""
+        from sqlmodel import select
+        async with DbContext.get_session_async() as session:
+            query = select(IndexingTaskNode.node_id).where(
+                IndexingTaskNode.task_id == previous_task_id,
+                IndexingTaskNode.node_type == "REPOSITORY",
+            ).limit(1)
+            result = await session.exec(query)
+            row = result.one_or_none()
+            return row
+
+    async def _carry_forward_unchanged(
+        self,
+        previous_task_id: UUID,
+        unchanged_file_paths: set,
+        builder: GraphBuilder,
+        old_repo_id: Optional[str],
+        new_repo_id: str,
+        rename_map: Optional[Dict[str, str]] = None,
+    ) -> Tuple[int, int, int]:
+        """
+        Load nodes from the previous task for unchanged files.
+        Populates the GraphBuilder's global_symbol_table so cross-file
+        resolution works for changed files.
+        Also copies nodes/edges/issues to the current task in PostgreSQL.
+
+        For renamed files, rename_map provides new_path → old_path mapping.
+        Nodes are queried by old_path from previous task, then stored with new_path.
+
+        Returns:
+            Tuple of (nodes_copied, edges_copied, issues_copied)
+        """
+        from sqlmodel import select
+        from ..core.models import NodeInfo as NI, NodeKind as NK
+
+        rename_map = rename_map or {}
+        # Build reverse map: old_path → new_path for path remapping
+        reverse_rename = {v: k for k, v in rename_map.items()}
+
+        nodes_copied = 0
+        edges_copied = 0
+        issues_copied = 0
+
+        batch_size = settings.db_batch_size
+
+        # For querying previous task, we need old paths for renamed files
+        query_paths = set()
+        for path in unchanged_file_paths:
+            if path in rename_map:
+                query_paths.add(rename_map[path])  # Use old path for query
+            else:
+                query_paths.add(path)
+        unchanged_list = list(query_paths)
+
+        # --- Copy nodes ---
+        # Process in chunks to avoid huge IN clauses
+        previous_node_ids = set()
+        chunk_size = 500
+        for chunk_start in range(0, len(unchanged_list), chunk_size):
+            chunk = unchanged_list[chunk_start:chunk_start + chunk_size]
+
+            async with DbContext.get_session_async() as session:
+                query = select(IndexingTaskNode).where(
+                    IndexingTaskNode.task_id == previous_task_id,
+                    IndexingTaskNode.file_path.in_(chunk),
+                )
+                result = await session.exec(query)
+                previous_nodes = list(result.all())
+
+                node_batch = []
+                for prev_node in previous_nodes:
+                    # Remap file_path for renamed files
+                    new_file_path = reverse_rename.get(prev_node.file_path, prev_node.file_path)
+                    previous_node_ids.add(prev_node.node_id)
+
+                    # For renamed files, nodes need re-pushing with updated file_path
+                    is_renamed = new_file_path != prev_node.file_path
+                    new_node = IndexingTaskNode(
+                        task_id=self.task_id,
+                        node_id=prev_node.node_id,
+                        node_type=prev_node.node_type,
+                        name=prev_node.name,
+                        qualified_name=prev_node.qualified_name,
+                        file_path=new_file_path,
+                        start_line=prev_node.start_line,
+                        end_line=prev_node.end_line,
+                        language=prev_node.language,
+                        docstring=prev_node.docstring,
+                        code_snippet=prev_node.code_snippet,
+                        embedding_text=prev_node.embedding_text,
+                        embedding_vector=prev_node.embedding_vector,
+                        properties=prev_node.properties,
+                        pushed_to_neo4j=False,
+                        pushed_to_qdrant=False,
+                    )
+                    node_batch.append(new_node)
+
+                    # Add to symbol table for cross-file resolution
+                    if (prev_node.qualified_name and
+                            prev_node.node_type not in ("CONTENT", "VECTOR", "EXTERNAL")):
+                        node_info = NI(
+                            id=prev_node.node_id,
+                            kind=NK(prev_node.node_type),
+                            qname=prev_node.qualified_name,
+                            name=prev_node.name or "",
+                            file=new_file_path or "",
+                            language=prev_node.language or "",
+                            span=None,
+                        )
+                        builder.global_symbol_table[prev_node.qualified_name] = node_info
+
+                # Batch insert nodes
+                for i in range(0, len(node_batch), batch_size):
+                    batch = node_batch[i:i + batch_size]
+                    session.add_all(batch)
+                    await session.commit()
+                nodes_copied += len(node_batch)
+
+        # --- Copy edges ---
+        # Only carry forward edges where BOTH endpoints are in unchanged files
+        async with DbContext.get_session_async() as session:
+            query = select(IndexingTaskEdge).where(
+                IndexingTaskEdge.task_id == previous_task_id,
+            )
+            result = await session.exec(query)
+            previous_edges = list(result.all())
+
+        edge_batch = []
+        for edge in previous_edges:
+            src_id = edge.source_node_id
+            tgt_id = edge.target_node_id
+
+            # Both endpoints must be in unchanged files
+            if src_id not in previous_node_ids and tgt_id not in previous_node_ids:
+                continue
+
+            # At least one endpoint must be in unchanged nodes
+            src_in = src_id in previous_node_ids
+            tgt_in = tgt_id in previous_node_ids
+
+            # Remap REPOSITORY source references
+            if src_id == old_repo_id:
+                src_id = new_repo_id
+                src_in = True  # The new repo node will exist
+
+            # Only carry forward if both endpoints will exist in the new task
+            if src_in and tgt_in:
+                new_edge = IndexingTaskEdge(
+                    task_id=self.task_id,
+                    source_node_id=src_id,
+                    target_node_id=tgt_id,
+                    edge_type=edge.edge_type,
+                    properties=edge.properties,
+                    pushed_to_neo4j=False,
+                )
+                edge_batch.append(new_edge)
+
+        if edge_batch:
+            async with DbContext.get_session_async() as session:
+                for i in range(0, len(edge_batch), batch_size):
+                    batch = edge_batch[i:i + batch_size]
+                    session.add_all(batch)
+                    await session.commit()
+            edges_copied = len(edge_batch)
+
+        # --- Copy issues ---
+        for chunk_start in range(0, len(unchanged_list), chunk_size):
+            chunk = unchanged_list[chunk_start:chunk_start + chunk_size]
+
+            async with DbContext.get_session_async() as session:
+                query = select(IndexingTaskIssue).where(
+                    IndexingTaskIssue.task_id == previous_task_id,
+                    IndexingTaskIssue.file_path.in_(chunk),
+                )
+                result = await session.exec(query)
+                previous_issues = list(result.all())
+
+                issue_batch = []
+                for prev_issue in previous_issues:
+                    issue_file_path = reverse_rename.get(prev_issue.file_path, prev_issue.file_path)
+                    new_issue = IndexingTaskIssue(
+                        task_id=self.task_id,
+                        issue_type=prev_issue.issue_type,
+                        severity=prev_issue.severity,
+                        message=prev_issue.message,
+                        file_path=issue_file_path,
+                        line_number=prev_issue.line_number,
+                        column_number=prev_issue.column_number,
+                        code_snippet=prev_issue.code_snippet,
+                    )
+                    issue_batch.append(new_issue)
+
+                for i in range(0, len(issue_batch), batch_size):
+                    batch = issue_batch[i:i + batch_size]
+                    session.add_all(batch)
+                    await session.commit()
+                issues_copied += len(issue_batch)
+
+        logger.info(
+            f"Carried forward {nodes_copied} nodes, {edges_copied} edges, "
+            f"{issues_copied} issues; {len(builder.global_symbol_table)} symbols in table"
+        )
+        return nodes_copied, edges_copied, issues_copied
+
+    async def _get_file_infos_for_paths(
+        self,
+        file_paths: set,
+        clone_path: Path,
+    ) -> List[Dict[str, Any]]:
+        """Get file info dicts for a set of file paths (for analyze_repository)."""
+        from sqlmodel import select
+        if not file_paths:
+            return []
+        async with DbContext.get_session_async() as session:
+            query = select(IndexingTaskFile).where(
+                IndexingTaskFile.task_id == self.task_id,
+                IndexingTaskFile.file_path.in_(list(file_paths)),
+            )
+            result = await session.exec(query)
+            file_records = list(result.all())
+
+        file_info_list = []
+        for fr in file_records:
+            abs_path = clone_path / fr.file_path
+            file_info_list.append({
+                "path": fr.file_path,
+                "absolute_path": str(abs_path),
+                "language": fr.language,
+            })
+        return file_info_list
     
     async def _persist_file_results(
         self,
@@ -638,8 +1475,8 @@ class IndexingPipeline:
         async with DbContext.get_session_async() as session:
             from sqlmodel import select
             query = select(IndexingTaskFile).where(IndexingTaskFile.id == file_id)
-            result = await session.execute(query)
-            file_record = result.scalar_one_or_none()
+            result = await session.exec(query)
+            file_record = result.one_or_none()
             
             if file_record:
                 file_record.status = status.value
@@ -655,27 +1492,31 @@ class IndexingPipeline:
     async def _step_resolve_references(self) -> None:
         """
         Step 4: Verify cross-file reference resolution.
-        
+
         NOTE: Cross-file references are already resolved during the two-pass
-        analysis in _step_parse_files. This step just verifies completion.
+        analysis in _step_parse_files. This step verifies completion and
+        extracts file-level dependencies for future incremental runs.
         """
         logger.info(f"Verifying cross-file references for task {self.task_id}")
-        
+
         # Count resolved imports for verification
         async with DbContext.get_session_async() as session:
             from sqlmodel import select, func
-            
+
             # Count import edges
             import_query = select(func.count(IndexingTaskEdge.id)).where(
                 IndexingTaskEdge.task_id == self.task_id,
                 IndexingTaskEdge.edge_type == "IMPORTS"
             )
-            result = await session.execute(import_query)
-            import_count = result.scalar_one() or 0
-            
+            result = await session.exec(import_query)
+            import_count = result.one() or 0
+
             logger.info(
                 f"Cross-file reference resolution complete: {import_count} import edges created"
             )
+
+        # Extract file dependency graph for future incremental runs
+        await self._extract_file_dependencies()
     
     async def _step_detect_issues(self) -> None:
         """Step 5: Detect code quality issues."""
@@ -691,8 +1532,8 @@ class IndexingPipeline:
             count_query = select(func.count(IndexingTaskIssue.id)).where(
                 IndexingTaskIssue.task_id == self.task_id
             )
-            result = await session.execute(count_query)
-            total_issues = result.scalar_one()
+            result = await session.exec(count_query)
+            total_issues = result.one()
             
             await indexing_task_service.update_task_status(
                 self.task_id,
@@ -704,23 +1545,52 @@ class IndexingPipeline:
     
     async def _step_clear_old_data(self) -> None:
         """
-        Step 6: Clear existing data before re-indexing.
+        Step 6: Clear existing data before syncing.
 
-        This prevents duplicate data when re-indexing the same task.
-        Clears both Neo4j graph nodes/edges and Qdrant vectors for this task_id.
+        For full index: clears current task's data (crash-recovery).
+        For incremental: clears ALL of previous task's data from Neo4j/Qdrant.
+        Phase 1 savings come from parsing, not sync — sync still pushes everything.
         """
+        task = await indexing_task_service.get_task(self.task_id)
+
+        if task.is_incremental and task.previous_task_id:
+            await self._clear_old_data_incremental(task)
+        else:
+            await self._clear_old_data_full()
+
+    async def _clear_old_data_full(self) -> None:
+        """Full clear — existing crash-recovery behavior for current task_id."""
         logger.info(f"Clearing old data for task {self.task_id}")
 
-        # Clear Neo4j graph data by task_id
         neo4j_deleted = await self.neo4j_sync.clear_task_data(self.task_id)
-
-        # Clear Qdrant vector data by task_id
         qdrant_deleted = await self.qdrant_sync.clear_task_data(self.task_id)
 
         logger.info(
             f"Cleared old data for task {self.task_id}: {neo4j_deleted} Neo4j nodes, "
             f"{qdrant_deleted} Qdrant vectors"
         )
+
+    async def _clear_old_data_incremental(self, task: IndexingTask) -> None:
+        """
+        Incremental clear — only crash-recovery for the current task.
+
+        Does NOT touch the previous task's Neo4j/Qdrant data. The previous
+        task's external data is preserved until the current task completes
+        successfully, at which point _cleanup_previous_task_data() removes it.
+
+        This ensures that if the current task fails mid-sync, the previous
+        task's data remains intact for the next retry attempt.
+        """
+        logger.info(f"Incremental clear: crash-recovery for task {self.task_id}")
+
+        neo4j_deleted = await self.neo4j_sync.clear_task_data(self.task_id)
+        qdrant_deleted = await self.qdrant_sync.clear_task_data(self.task_id)
+
+        if neo4j_deleted or qdrant_deleted:
+            logger.info(
+                f"Cleared stale data for task {self.task_id}: "
+                f"{neo4j_deleted} Neo4j nodes, {qdrant_deleted} Qdrant vectors"
+            )
     
     async def _step_sync_neo4j(self) -> None:
         """Step 7: Sync nodes and edges to Neo4j (isolated by task_id)."""
@@ -767,7 +1637,44 @@ class IndexingPipeline:
         )
         
         logger.info(f"Synced {vectors_synced} vectors to Qdrant")
-    
+
+        # Post-sync graph integrity validation (for incremental runs)
+        if task.is_incremental:
+            await self._validate_and_repair_graph()
+
+    async def _validate_and_repair_graph(self) -> None:
+        """Run graph integrity validation and auto-repair after incremental sync."""
+        issues = await self.neo4j_sync.validate_graph_integrity(self.task_id)
+
+        if any(v > 0 for v in issues.values()):
+            logger.warning(f"Graph integrity issues detected: {issues}")
+
+            # Auto-repair dangling edges
+            if issues.get("dangling_edges", 0) > 0:
+                repaired = await self.neo4j_sync.repair_dangling_edges(self.task_id)
+                logger.info(f"Auto-repaired {repaired} dangling edges")
+        else:
+            logger.info("Graph integrity check passed")
+
+        # Update incremental metrics with graph integrity and cache stats
+        task = await indexing_task_service.get_task(self.task_id)
+        metrics = dict(task.incremental_metrics) if task.incremental_metrics else {}
+        metrics["graph_integrity_issues"] = issues
+
+        # Add embedding cache stats if available
+        from ..embedding.cached_embedder import CachedEmbedder
+        embedder = ServiceRegistry.get_embedder()
+        if isinstance(embedder, CachedEmbedder):
+            cache_stats = embedder.get_stats()
+            metrics["embedding_cache_hits"] = cache_stats.get("hits", 0)
+            metrics["embedding_cache_misses"] = cache_stats.get("misses", 0)
+
+        await indexing_task_service.update_task_status(
+            self.task_id,
+            IndexingTaskStatus.SYNC_QDRANT,
+            incremental_metrics=metrics,
+        )
+
     async def _step_cleanup(self) -> None:
         """Step 8: Cleanup temporary files."""
         logger.info(f"Cleaning up for task {self.task_id}")
@@ -804,6 +1711,71 @@ class IndexingPipeline:
                 total_issues=stats["total_issues"],
             )
     
+    async def _cleanup_previous_task_data(self) -> None:
+        """
+        Clean up the previous task's data after the current incremental task
+        has completed successfully.
+
+        Deletes:
+        - Neo4j nodes for the previous task
+        - Qdrant collection for the previous task
+        - Postgres heavy data (nodes, edges, issues, files, dependencies)
+
+        Preserves:
+        - The IndexingTask row itself (needed for chaining: commit_hash,
+          incremental_depth, previous_task_id)
+
+        This is safe because:
+        - The current task's data is fully synced to all stores
+        - The previous task's data is no longer needed by any consumer
+        - If this cleanup fails, it's non-fatal — orphaned data is inert
+        """
+        task = await indexing_task_service.get_task(self.task_id)
+        if not task.is_incremental or not task.previous_task_id:
+            return
+
+        previous_task_id = task.previous_task_id
+
+        try:
+            neo4j_deleted = await self.neo4j_sync.clear_task_data(previous_task_id)
+            qdrant_deleted = await self.qdrant_sync.clear_task_data(previous_task_id)
+            logger.info(
+                f"Cleaned up previous task {previous_task_id}: "
+                f"{neo4j_deleted} Neo4j nodes, {qdrant_deleted} Qdrant vectors"
+            )
+        except Exception as e:
+            logger.warning(
+                f"Failed to clean up previous task {previous_task_id} external data: {e}. "
+                f"Orphaned data is inert and will not affect queries."
+            )
+
+        try:
+            async with DbContext.get_session_async() as session:
+                await session.exec(
+                    delete(IndexingTaskNode).where(IndexingTaskNode.task_id == previous_task_id)
+                )
+                await session.exec(
+                    delete(IndexingTaskEdge).where(IndexingTaskEdge.task_id == previous_task_id)
+                )
+                await session.exec(
+                    delete(IndexingTaskIssue).where(IndexingTaskIssue.task_id == previous_task_id)
+                )
+                await session.exec(
+                    delete(IndexingTaskFile).where(IndexingTaskFile.task_id == previous_task_id)
+                )
+                await session.exec(
+                    delete(IndexingTaskFileDependency).where(
+                        IndexingTaskFileDependency.task_id == previous_task_id
+                    )
+                )
+                await session.commit()
+            logger.info(f"Cleaned up previous task {previous_task_id} Postgres data")
+        except Exception as e:
+            logger.warning(
+                f"Failed to clean up previous task {previous_task_id} Postgres data: {e}. "
+                f"Orphaned rows will not affect queries."
+            )
+
     async def _trigger_agents_analysis(self) -> None:
         """
         Trigger agents analysis in the Agent Service.

@@ -5,7 +5,8 @@ from datetime import datetime
 from typing import Optional, List, Dict, Any
 from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator, HttpUrl
+
+from pydantic import BaseModel, Field, field_validator
 
 
 # ============================================================
@@ -42,6 +43,14 @@ class CreateIndexingTaskRequest(BaseModel):
         None,
         max_length=500,
         description="GitHub Personal Access Token for private repositories"
+    )
+    repository_id: Optional[UUID] = Field(
+        None,
+        description="Repository UUID (from the repositories table). Enables stable lookup for incremental indexing."
+    )
+    force_full_reindex: bool = Field(
+        False,
+        description="Force a full re-index even if a previous completed task exists for this repo/branch"
     )
 
     @field_validator('user_id')
@@ -111,6 +120,7 @@ class IndexingTaskResponse(BaseModel):
     repo_name: str
     repo_url: str
     branch_name: Optional[str]
+    repository_id: Optional[UUID] = None
 
     # Processing State
     status: str
@@ -133,12 +143,18 @@ class IndexingTaskResponse(BaseModel):
     
     # Retry Information
     retry_count: int
-    
+
+    # Diff-based re-indexing
+    is_incremental: bool = Field(False, description="Whether this task used diff-based indexing")
+    previous_task_id: Optional[UUID] = Field(None, description="Baseline task ID if incremental")
+    incremental_depth: int = Field(0, description="Chain depth of incremental runs")
+    incremental_metrics: Optional[Dict[str, Any]] = Field(None, description="Metrics from incremental run")
+
     # Timing
     created_on: datetime
     started_at: Optional[datetime]
     completed_at: Optional[datetime]
-    
+
     class Config:
         from_attributes = True
 

@@ -609,11 +609,25 @@ class TypeScriptASTVisitor(BaseASTVisitor):
         is_type_only: bool
     ) -> None:
         """Process re-export statements."""
+        # Re-exports create a real cross-file dependency: this file depends on
+        # the source module. Create an IMPORTS edge so the dependency graph
+        # captures this relationship for incremental reindexing.
+        if self._module_node_id:
+            resolved = self.import_resolver.module_resolver.resolve(module_specifier) if self.import_resolver.module_resolver else None
+            target_qname = resolved or module_specifier
+            target_node = self.node_builder.external_node(target_qname)
+            self.edge_builder.add_import_edge(
+                self._module_node_id,
+                target_node.id,
+                import_kind="reexport",
+                is_type_only=is_type_only,
+            )
+
         # Check for namespace re-export: export * from './module'
         if self._has_child_type(node, '*') or self._has_child_type(node, 'namespace_export'):
             self.export_tracker.add_reexport_all(module_specifier)
 
-            # Create edge
+            # Create EXPORTS edge
             if self._module_node_id:
                 resolved = self.import_resolver.module_resolver.resolve(module_specifier) if self.import_resolver.module_resolver else None
                 target_qname = resolved or module_specifier
@@ -1543,6 +1557,17 @@ class TypeScriptASTVisitor(BaseASTVisitor):
                                     module_specifier=module_specifier,
                                     destructured_name=original,
                                 )
+                        # Create IMPORTS edge for dependency tracking
+                        # (must not skip this — the dependency graph needs it)
+                        if self._module_node_id:
+                            resolved = self.import_resolver.module_resolver.resolve(module_specifier) if self.import_resolver.module_resolver else None
+                            target_qname = resolved or module_specifier
+                            target_node = self.node_builder.external_node(target_qname)
+                            self.edge_builder.add_import_edge(
+                                self._module_node_id,
+                                target_node.id,
+                                import_kind="commonjs",
+                            )
                         return
 
                 if local_name:

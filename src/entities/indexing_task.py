@@ -111,6 +111,37 @@ class IndexingTask(BaseEntityMixin, table=True):
         index=True
     )
 
+    # Diff-based re-indexing fields
+    previous_task_id: Optional[UUID] = Field(
+        default=None,
+        foreign_key=f"{settings.database_schema}.indexing_tasks.id",
+        index=True,
+    )
+    base_commit: Optional[str] = Field(
+        default=None,
+        max_length=40,
+    )
+    is_incremental: bool = Field(
+        default=False,
+    )
+    incremental_depth: int = Field(
+        default=0,
+        ge=0,
+    )
+    force_full_reindex: bool = Field(
+        default=False,
+    )
+    commit_hash: Optional[str] = Field(
+        default=None,
+        max_length=40,
+    )
+
+    # Incremental run metrics (Phase 3)
+    incremental_metrics: Optional[dict] = Field(
+        default=None,
+        sa_column=Column(JSONB),
+    )
+
     # Relationships
     files: List["IndexingTaskFile"] = Relationship(back_populates="task")
     nodes: List["IndexingTaskNode"] = Relationship(back_populates="task")

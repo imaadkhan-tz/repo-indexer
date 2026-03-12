@@ -9,7 +9,7 @@ from typing import List, Optional, Tuple, Dict, Any
 from uuid import UUID
 from urllib.parse import urlparse
 
-from sqlmodel import select, and_, func, desc, or_
+from sqlmodel import select, and_, func, desc, or_, col
 
 from ..db.context import DbContext
 from ..entities import (
@@ -42,6 +42,33 @@ class RepositoryService:
     Handles repository CRUD operations, token resolution,
     and branch fetching.
     """
+
+    @staticmethod
+    def normalize_url(url: str) -> str:
+        """
+        Normalize a repository URL by stripping trailing '/', '.git', and lowercasing the host.
+
+        Examples:
+            https://github.com/org/repo.git  → https://github.com/org/repo
+            https://github.com/org/repo/     → https://github.com/org/repo
+            https://GitHub.com/org/repo.git/ → https://github.com/org/repo
+        """
+        url = url.strip().rstrip("/")
+        if url.endswith(".git"):
+            url = url[:-4]
+        # Lowercase the scheme + host, preserve path casing
+        parsed = urlparse(url)
+        url = parsed._replace(
+            scheme=parsed.scheme.lower(),
+            netloc=parsed.netloc.lower(),
+        ).geturl()
+        return url
+
+    @staticmethod
+    def url_variants(url: str) -> list[str]:
+        """Return normalized URL variants to match against (with and without .git)."""
+        normalized = RepositoryService.normalize_url(url)
+        return [normalized, normalized + ".git"]
 
     @staticmethod
     def extract_name_from_url(url: str) -> str:
@@ -217,16 +244,21 @@ class RepositoryService:
             return repo
 
     async def _get_by_url(self, session, user_id: str, url: str) -> Optional[Repository]:
-        """Internal method to get repository by URL within a session."""
+        """Internal method to get repository by URL within a session.
+
+        Matches against normalized URL variants (with/without .git suffix)
+        so that 'repo' and 'repo.git' resolve to the same record.
+        """
+        variants = self.url_variants(url)
         query = select(Repository).where(
             and_(
                 Repository.user_id == user_id,
-                Repository.url == url,
+                col(Repository.url).in_(variants),
                 Repository.is_deleted == False
             )
         )
-        result = await session.execute(query)
-        return result.scalar_one_or_none()
+        result = await session.exec(query)
+        return result.first()
 
     async def get_repository(
         self,
@@ -251,8 +283,8 @@ class RepositoryService:
                     Repository.is_deleted == False
                 )
             )
-            result = await session.execute(query)
-            return result.scalar_one_or_none()
+            result = await session.exec(query)
+            return result.one_or_none()
 
     async def get_repository_by_url(
         self,
@@ -323,8 +355,8 @@ class RepositoryService:
 
             # Count query
             count_query = select(func.count(Repository.id)).where(and_(*base_conditions))
-            count_result = await session.execute(count_query)
-            total = count_result.scalar_one()
+            count_result = await session.exec(count_query)
+            total = count_result.one()
 
             # Data query with pagination
             offset = (page - 1) * limit
@@ -336,8 +368,8 @@ class RepositoryService:
                 .offset(offset)
             )
 
-            result = await session.execute(query)
-            repositories = list(result.scalars().all())
+            result = await session.exec(query)
+            repositories = list(result.all())
 
             return repositories, total
 
@@ -373,8 +405,8 @@ class RepositoryService:
                     Repository.is_deleted == False
                 )
             )
-            result = await session.execute(query)
-            repo = result.scalar_one_or_none()
+            result = await session.exec(query)
+            repo = result.one_or_none()
 
             if not repo:
                 raise ValueError(f"Repository {repository_id} not found")
@@ -424,8 +456,8 @@ class RepositoryService:
                     Repository.is_deleted == False
                 )
             )
-            result = await session.execute(query)
-            repo = result.scalar_one_or_none()
+            result = await session.exec(query)
+            repo = result.one_or_none()
 
             if not repo:
                 return False
@@ -478,8 +510,8 @@ class RepositoryService:
                     Repository.is_deleted == False
                 )
             )
-            repo_result = await session.execute(repo_query)
-            repo = repo_result.scalar_one_or_none()
+            repo_result = await session.exec(repo_query)
+            repo = repo_result.one_or_none()
 
             if not repo:
                 raise ValueError(f"Repository {repository_id} not found")
@@ -497,8 +529,8 @@ class RepositoryService:
                         GitHubSource.is_deleted == False
                     )
                 )
-                source_result = await session.execute(source_query)
-                source = source_result.scalar_one_or_none()
+                source_result = await session.exec(source_query)
+                source = source_result.one_or_none()
 
                 if source and source.override_token:
                     return token_encryption.decrypt(source.override_token), TokenSource.GITHUB_SOURCE
@@ -513,8 +545,8 @@ class RepositoryService:
                         Workspace.is_deleted == False
                     )
                 )
-                workspace_result = await session.execute(workspace_query)
-                workspace = workspace_result.scalar_one_or_none()
+                workspace_result = await session.exec(workspace_query)
+                workspace = workspace_result.one_or_none()
 
                 if workspace and workspace.override_token:
                     return token_encryption.decrypt(workspace.override_token), TokenSource.WORKSPACE
@@ -535,8 +567,8 @@ class RepositoryService:
                     .order_by(Workspace.created_on)  # Use oldest workspace with token
                     .limit(1)
                 )
-                wr_result = await session.execute(wr_query)
-                workspace = wr_result.scalar_one_or_none()
+                wr_result = await session.exec(wr_query)
+                workspace = wr_result.one_or_none()
 
                 if workspace and workspace.override_token:
                     return token_encryption.decrypt(workspace.override_token), TokenSource.WORKSPACE
@@ -548,8 +580,8 @@ class RepositoryService:
                     UserSettings.is_deleted == False
                 )
             )
-            settings_result = await session.execute(settings_query)
-            settings = settings_result.scalar_one_or_none()
+            settings_result = await session.exec(settings_query)
+            settings = settings_result.one_or_none()
 
             if settings and settings.global_github_token:
                 return token_encryption.decrypt(settings.global_github_token), TokenSource.GLOBAL
@@ -661,8 +693,8 @@ class RepositoryService:
                     Repository.is_deleted == False
                 )
             )
-            result = await session.execute(query)
-            return result.scalar_one_or_none()
+            result = await session.exec(query)
+            return result.one_or_none()
 
     async def update_from_github(
         self,
@@ -692,8 +724,8 @@ class RepositoryService:
                     Repository.is_deleted == False
                 )
             )
-            result = await session.execute(query)
-            repo = result.scalar_one_or_none()
+            result = await session.exec(query)
+            repo = result.one_or_none()
 
             if not repo:
                 raise ValueError(f"Repository {repository_id} not found")
@@ -819,8 +851,8 @@ class RepositoryService:
                 .order_by(desc(Repository.modified_on))
             )
 
-            result = await session.execute(query)
-            return list(result.scalars().all())
+            result = await session.exec(query)
+            return list(result.all())
 
     async def count_repositories_by_source(
         self,
@@ -845,8 +877,8 @@ class RepositoryService:
                     Repository.is_deleted == False
                 )
             )
-            result = await session.execute(query)
-            return result.scalar_one()
+            result = await session.exec(query)
+            return result.one()
 
     async def get_workspaces_for_repository(
         self,
@@ -878,8 +910,8 @@ class RepositoryService:
                 .order_by(Workspace.name)
             )
 
-            result = await session.execute(query)
-            return list(result.scalars().all())
+            result = await session.exec(query)
+            return list(result.all())
 
     async def list_indexing_tasks(
         self,

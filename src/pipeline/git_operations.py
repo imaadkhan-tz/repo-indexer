@@ -145,6 +145,27 @@ class GitOperations:
         
         return authenticated_url
     
+    async def get_commit_hash(self, repo_path: Path) -> Optional[str]:
+        """Get the HEAD commit hash of a cloned repository."""
+        try:
+            loop = asyncio.get_event_loop()
+            result = await loop.run_in_executor(
+                None,
+                lambda: subprocess.run(
+                    ["git", "rev-parse", "HEAD"],
+                    cwd=str(repo_path),
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+            )
+            if result.returncode == 0:
+                return result.stdout.strip()
+            return None
+        except Exception as e:
+            logger.warning(f"Failed to get commit hash: {e}")
+            return None
+
     async def cleanup(self, clone_path: Path) -> None:
         """
         Remove a cloned repository.

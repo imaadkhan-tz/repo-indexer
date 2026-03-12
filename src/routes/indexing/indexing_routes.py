@@ -35,6 +35,7 @@ router = APIRouter(prefix="/indexing", tags=["Indexing"])
     responses={
         202: {"description": "Task created and queued for processing"},
         400: {"model": ErrorResponse, "description": "Invalid request"},
+        409: {"model": ErrorResponse, "description": "Concurrent task conflict"},
         500: {"model": ErrorResponse, "description": "Internal server error"},
     }
 )
@@ -61,6 +62,8 @@ async def create_indexing_task(
             repo_url=request.repo_url,
             branch_name=request.branch_name,
             github_token=request.github_token,
+            repository_id=request.repository_id,
+            force_full_reindex=request.force_full_reindex,
         )
 
         logger.info(f"Created indexing task {task.id} for user {request.user_id}: {request.repo_url}")
@@ -69,6 +72,8 @@ async def create_indexing_task(
 
     except ValueError as e:
         logger.warning(f"Invalid request: {e}")
+        if "already active" in str(e):
+            raise HTTPException(status_code=409, detail=str(e))
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         logger.exception(f"Error creating indexing task: {e}")

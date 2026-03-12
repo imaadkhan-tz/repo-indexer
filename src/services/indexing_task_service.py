@@ -19,8 +19,23 @@ from ..entities import (
     IndexingTaskIssue,
 )
 from ..utils.encryption import token_encryption
+from ..utils.settings import settings
+from .repository_service import RepositoryService
 
 logger = logging.getLogger(__name__)
+
+ACTIVE_STATUSES = {
+    IndexingTaskStatus.PENDING.value,
+    IndexingTaskStatus.CLONING.value,
+    IndexingTaskStatus.FILE_DISCOVERY.value,
+    IndexingTaskStatus.PARSING.value,
+    IndexingTaskStatus.CROSS_REFERENCE.value,
+    IndexingTaskStatus.ISSUE_DETECTION.value,
+    IndexingTaskStatus.CLEARING_OLD_DATA.value,
+    IndexingTaskStatus.SYNC_NEO4J.value,
+    IndexingTaskStatus.SYNC_QDRANT.value,
+    IndexingTaskStatus.CLEANUP.value,
+}
 
 
 class IndexingTaskService:
@@ -31,6 +46,83 @@ class IndexingTaskService:
     coordination with the background worker.
     """
 
+    async def has_active_task(
+        self,
+        user_id: str,
+        repo_url: str,
+        branch_name: Optional[str],
+        repository_id: Optional[UUID] = None,
+    ) -> Optional[IndexingTask]:
+        """
+        Check if there's an active (PENDING or in-progress) task for the same
+        user + repo + branch. Returns the active task if found, None otherwise.
+        """
+        async with DbContext.get_session_async() as session:
+            query = (
+                select(IndexingTask)
+                .where(
+                    IndexingTask.user_id == user_id,
+                    IndexingTask.status.in_(ACTIVE_STATUSES),
+                    IndexingTask.is_deleted == False,
+                )
+                .limit(1)
+            )
+
+            if repository_id:
+                query = query.where(
+                    IndexingTask.repository_id == repository_id,
+                    IndexingTask.branch_name == branch_name,
+                )
+            else:
+                url_variants = RepositoryService.url_variants(repo_url)
+                query = query.where(
+                    IndexingTask.repo_url.in_(url_variants),
+                    IndexingTask.branch_name == branch_name,
+                )
+
+            result = await session.exec(query)
+            return result.one_or_none()
+
+    async def find_previous_completed_task(
+        self,
+        user_id: str,
+        repo_url: str,
+        branch_name: Optional[str],
+        repository_id: Optional[UUID] = None,
+    ) -> Optional[IndexingTask]:
+        """
+        Find the most recent COMPLETED task for the same user + repo + branch.
+        Used as the baseline for diff-based re-indexing.
+
+        Prefers repository_id lookup over repo_url string matching when available.
+        """
+        async with DbContext.get_session_async() as session:
+            query = (
+                select(IndexingTask)
+                .where(
+                    IndexingTask.user_id == user_id,
+                    IndexingTask.status == IndexingTaskStatus.COMPLETED.value,
+                    IndexingTask.is_deleted == False,
+                )
+                .order_by(IndexingTask.created_on.desc())
+                .limit(1)
+            )
+
+            if repository_id:
+                query = query.where(
+                    IndexingTask.repository_id == repository_id,
+                    IndexingTask.branch_name == branch_name,
+                )
+            else:
+                url_variants = RepositoryService.url_variants(repo_url)
+                query = query.where(
+                    IndexingTask.repo_url.in_(url_variants),
+                    IndexingTask.branch_name == branch_name,
+                )
+
+            result = await session.exec(query)
+            return result.one_or_none()
+
     async def create_task(
         self,
         user_id: str,
@@ -39,6 +131,7 @@ class IndexingTaskService:
         branch_name: Optional[str] = None,
         github_token: Optional[str] = None,
         repository_id: Optional[UUID] = None,
+        force_full_reindex: bool = False,
     ) -> IndexingTask:
         """
         Create a new indexing task.
@@ -50,15 +143,69 @@ class IndexingTaskService:
             branch_name: Optional branch name
             github_token: Optional GitHub token (will be encrypted)
             repository_id: Optional repository ID (links to Repository entity)
+            force_full_reindex: Force a full re-index even if a baseline exists
 
         Returns:
             Created IndexingTask
         """
+        # Auto-resolve repository_id from repo_url if not provided
+        if not repository_id:
+            from . import repository_service
+            repo = await repository_service.get_repository_by_url(user_id, repo_url)
+            if repo:
+                repository_id = repo.id
+                logger.info(
+                    f"Auto-resolved repository_id={repository_id} from repo_url={repo_url}"
+                )
+
+        # Check for active task FIRST
+        active = await self.has_active_task(
+            user_id=user_id,
+            repo_url=repo_url,
+            branch_name=branch_name,
+            repository_id=repository_id,
+        )
+        if active:
+            raise ValueError(
+                f"An indexing task is already active for this repository/branch "
+                f"(task_id={active.id}, status={active.status}). "
+                f"Please wait for it to complete before requesting a new index."
+            )
+
         async with DbContext.get_session_async() as session:
             # Encrypt token if provided
             encrypted_token = None
             if github_token:
                 encrypted_token = token_encryption.encrypt(github_token)
+
+            # Determine if this can be an incremental task
+            is_incremental = False
+            previous_task_id = None
+            base_commit = None
+            incremental_depth = 0
+
+            if not force_full_reindex and settings.incremental_indexing_enabled:
+                previous_task = await self.find_previous_completed_task(
+                    user_id=user_id,
+                    repo_url=repo_url,
+                    branch_name=branch_name,
+                    repository_id=repository_id,
+                )
+                if previous_task:
+                    if (
+                        settings.auto_full_reindex_enabled
+                        and previous_task.incremental_depth >= settings.max_incremental_depth
+                    ):
+                        logger.info(
+                            f"Incremental depth {previous_task.incremental_depth} "
+                            f"reached threshold {settings.max_incremental_depth}, "
+                            f"triggering automatic full re-index"
+                        )
+                    else:
+                        is_incremental = True
+                        previous_task_id = previous_task.id
+                        base_commit = previous_task.commit_hash
+                        incremental_depth = previous_task.incremental_depth + 1
 
             task = IndexingTask(
                 user_id=user_id,
@@ -68,13 +215,21 @@ class IndexingTaskService:
                 github_token_encrypted=encrypted_token,
                 status=IndexingTaskStatus.PENDING.value,
                 repository_id=repository_id,
+                is_incremental=is_incremental,
+                previous_task_id=previous_task_id,
+                base_commit=base_commit,
+                incremental_depth=incremental_depth,
+                force_full_reindex=force_full_reindex,
             )
 
             session.add(task)
             await session.commit()
             await session.refresh(task)
 
-            logger.info(f"Created indexing task {task.id} for user {user_id}: {repo_url}")
+            log_msg = f"Created indexing task {task.id} for user {user_id}: {repo_url}"
+            if is_incremental:
+                log_msg += f" (incremental, previous={previous_task_id}, depth={incremental_depth})"
+            logger.info(log_msg)
             return task
 
     async def get_task(self, task_id: UUID) -> Optional[IndexingTask]:
@@ -94,8 +249,8 @@ class IndexingTaskService:
                     IndexingTask.is_deleted == False
                 )
             )
-            result = await session.execute(query)
-            return result.scalar_one_or_none()
+            result = await session.exec(query)
+            return result.one_or_none()
 
     async def list_tasks(
         self,
@@ -143,15 +298,15 @@ class IndexingTaskService:
                 count_query = count_query.where(IndexingTask.repository_id == repository_id)
 
             # Get total count
-            count_result = await session.execute(count_query)
-            total = count_result.scalar_one()
+            count_result = await session.exec(count_query)
+            total = count_result.one()
 
             # Apply pagination and ordering
             query = query.order_by(desc(IndexingTask.created_on))
             query = query.limit(limit).offset(offset)
 
-            result = await session.execute(query)
-            tasks = list(result.scalars().all())
+            result = await session.exec(query)
+            tasks = list(result.all())
 
             return tasks, total
 
@@ -184,8 +339,8 @@ class IndexingTaskService:
         """
         async with DbContext.get_session_async() as session:
             query = select(IndexingTask).where(IndexingTask.id == task_id)
-            result = await session.execute(query)
-            task = result.scalar_one_or_none()
+            result = await session.exec(query)
+            task = result.one_or_none()
             
             if not task:
                 return None
@@ -245,8 +400,8 @@ class IndexingTaskService:
                 )
             ).order_by(IndexingTask.created_on).limit(1)
             
-            result = await session.execute(query)
-            task = result.scalar_one_or_none()
+            result = await session.exec(query)
+            task = result.one_or_none()
             
             if not task:
                 return None
@@ -271,8 +426,8 @@ class IndexingTaskService:
         """
         async with DbContext.get_session_async() as session:
             query = select(IndexingTask).where(IndexingTask.id == task_id)
-            result = await session.execute(query)
-            task = result.scalar_one_or_none()
+            result = await session.exec(query)
+            task = result.one_or_none()
             
             if task:
                 task.worker_id = None
@@ -307,8 +462,8 @@ class IndexingTaskService:
                     IndexingTask.is_deleted == False
                 )
             )
-            result = await session.execute(query)
-            task = result.scalar_one_or_none()
+            result = await session.exec(query)
+            task = result.one_or_none()
             
             if not task:
                 return None
@@ -358,8 +513,8 @@ class IndexingTaskService:
                     IndexingTask.is_deleted == False
                 )
             )
-            result = await session.execute(query)
-            task = result.scalar_one_or_none()
+            result = await session.exec(query)
+            task = result.one_or_none()
             
             if not task:
                 return False
@@ -416,14 +571,14 @@ class IndexingTaskService:
                 query = query.where(IndexingTaskFile.status == status)
                 count_query = count_query.where(IndexingTaskFile.status == status)
             
-            count_result = await session.execute(count_query)
-            total = count_result.scalar_one()
+            count_result = await session.exec(count_query)
+            total = count_result.one()
             
             query = query.order_by(IndexingTaskFile.file_path)
             query = query.limit(limit).offset(offset)
             
-            result = await session.execute(query)
-            files = list(result.scalars().all())
+            result = await session.exec(query)
+            files = list(result.all())
             
             return files, total
 
@@ -458,8 +613,8 @@ class IndexingTaskService:
             if issue_type:
                 query = query.where(IndexingTaskIssue.issue_type == issue_type)
             
-            result = await session.execute(query)
-            return list(result.scalars().all())
+            result = await session.exec(query)
+            return list(result.all())
 
     async def get_task_stats(self, task_id: UUID) -> Optional[Dict[str, Any]]:
         """
@@ -474,8 +629,8 @@ class IndexingTaskService:
         async with DbContext.get_session_async() as session:
             # Get task
             task_query = select(IndexingTask).where(IndexingTask.id == task_id)
-            task_result = await session.execute(task_query)
-            task = task_result.scalar_one_or_none()
+            task_result = await session.exec(task_query)
+            task = task_result.one_or_none()
             
             if not task:
                 return None
@@ -488,7 +643,7 @@ class IndexingTaskService:
                 IndexingTaskFile.task_id == task_id
             ).group_by(IndexingTaskFile.status)
             
-            file_counts_result = await session.execute(file_counts_query)
+            file_counts_result = await session.exec(file_counts_query)
             file_counts = {row[0]: row[1] for row in file_counts_result.all()}
             
             # Count nodes synced
@@ -498,7 +653,7 @@ class IndexingTaskService:
                 func.count(IndexingTaskNode.id)
             ).where(IndexingTaskNode.task_id == task_id)
             
-            nodes_result = await session.execute(nodes_synced_query)
+            nodes_result = await session.exec(nodes_synced_query)
             nodes_row = nodes_result.one()
             
             # Count edges synced
@@ -507,15 +662,15 @@ class IndexingTaskService:
                 func.count(IndexingTaskEdge.id)
             ).where(IndexingTaskEdge.task_id == task_id)
             
-            edges_result = await session.execute(edges_synced_query)
+            edges_result = await session.exec(edges_synced_query)
             edges_row = edges_result.one()
             
             # Count issues
             issues_count_query = select(func.count(IndexingTaskIssue.id)).where(
                 IndexingTaskIssue.task_id == task_id
             )
-            issues_result = await session.execute(issues_count_query)
-            issues_count = issues_result.scalar_one()
+            issues_result = await session.exec(issues_count_query)
+            issues_count = issues_result.one()
             
             return {
                 "task_id": task_id,
@@ -554,8 +709,8 @@ class IndexingTaskService:
                     IndexingTask.is_deleted == False
                 )
             )
-            result = await session.execute(query)
-            task = result.scalar_one_or_none()
+            result = await session.exec(query)
+            task = result.one_or_none()
 
             if not task:
                 return {
@@ -634,8 +789,8 @@ class IndexingTaskService:
 
             query = query.order_by(desc(IndexingTask.created_on)).limit(1)
 
-            result = await session.execute(query)
-            return result.scalar_one_or_none()
+            result = await session.exec(query)
+            return result.one_or_none()
 
     async def get_repository_task_summary(
         self,
@@ -665,7 +820,7 @@ class IndexingTaskService:
                 )
             ).group_by(IndexingTask.status)
 
-            status_result = await session.execute(status_counts_query)
+            status_result = await session.exec(status_counts_query)
             status_counts = {row[0]: row[1] for row in status_result.all()}
 
             # Get unique branches indexed (with at least one completed task)
@@ -679,7 +834,7 @@ class IndexingTaskService:
                 )
             ).distinct()
 
-            branches_result = await session.execute(branches_query)
+            branches_result = await session.exec(branches_query)
             branches_indexed = [row[0] for row in branches_result.all() if row[0]]
 
             total = sum(status_counts.values())

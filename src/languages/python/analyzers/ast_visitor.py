@@ -316,6 +316,15 @@ class PythonASTVisitor(BaseASTVisitor, ast.NodeVisitor):
         if target_mod:
             target_node = self.node_builder.external_node(target_mod)
             self.edge_builder.add_edge(self.module_node.id, target_node.id, EdgeType.IMPORTS)
+        elif level > 0:
+            # Bare relative import: "from . import X", "from .. import Y"
+            # No module name, so create an IMPORTS edge per imported name
+            # to ensure the dependency graph captures these relationships.
+            for name, _ in names:
+                resolved = self.imports.resolve(name)
+                edge_target = resolved or ("." * level + name)
+                target_node = self.node_builder.external_node(edge_target)
+                self.edge_builder.add_edge(self.module_node.id, target_node.id, EdgeType.IMPORTS)
 
         self.generic_visit(node)
     

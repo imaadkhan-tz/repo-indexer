@@ -27,6 +27,15 @@ class FileProcessingStatus(str, Enum):
     SKIPPED = "SKIPPED"
 
 
+class FileChangeStatus(str, Enum):
+    """Change status relative to the previous task."""
+    NEW = "NEW"
+    MODIFIED = "MODIFIED"
+    UNCHANGED = "UNCHANGED"
+    DELETED = "DELETED"
+    RENAMED = "RENAMED"
+
+
 class IndexingTaskFile(BaseEntityMixin, table=True):
     """
     Represents a file being processed in an indexing task.
@@ -67,5 +76,15 @@ class IndexingTaskFile(BaseEntityMixin, table=True):
     processed_at: Optional[datetime] = Field(default=None, sa_type=DateTime(timezone=False))
     processing_duration_ms: Optional[int] = Field(default=None)
     
+    # Diff-based re-indexing
+    change_status: Optional[str] = Field(
+        default=None,
+        max_length=20,
+    )
+    impacted_by_dependency: bool = Field(
+        default=False,
+        description="True if this file was re-analyzed because a dependency changed (not the file itself)",
+    )
+
     # Relationship
     task: "IndexingTask" = Relationship(back_populates="files")

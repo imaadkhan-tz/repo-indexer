@@ -27,9 +27,10 @@ This README explains what the project is, how to configure and run it locally wi
 
 ## Version
 
-Current version: **0.1.1**
+Current version: **0.2.0**
 
 ### Recent Changes
+- **v0.2.0** - Diff-based incremental re-indexing with embedding cache, file dependency tracking, transitive dependency expansion, Neo4j/Qdrant selective sync, graph integrity validation, and incremental metrics
 - **v0.1.1** - Add secret scanning and redaction for indexed source code
 - **v0.1.0** - Initial release (multi-language code indexing with Neo4j and Qdrant)
 

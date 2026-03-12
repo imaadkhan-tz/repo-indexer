@@ -157,8 +157,8 @@ class GitHubSourceService:
                             Repository.is_deleted == True
                         )
                     )
-                    repo_result = await session.execute(repo_query)
-                    reactivated_repos = repo_result.scalars().all()
+                    repo_result = await session.exec(repo_query)
+                    reactivated_repos = repo_result.all()
                     
                     for repo in reactivated_repos:
                         repo.is_deleted = False
@@ -226,8 +226,8 @@ class GitHubSourceService:
             conditions.append(GitHubSource.is_deleted == False)
         
         query = select(GitHubSource).where(and_(*conditions))
-        result = await session.execute(query)
-        return result.scalar_one_or_none()
+        result = await session.exec(query)
+        return result.one_or_none()
 
     async def get_source(
         self,
@@ -252,8 +252,8 @@ class GitHubSourceService:
                     GitHubSource.is_deleted == False
                 )
             )
-            result = await session.execute(query)
-            return result.scalar_one_or_none()
+            result = await session.exec(query)
+            return result.one_or_none()
 
     async def list_sources(
         self,
@@ -286,8 +286,8 @@ class GitHubSourceService:
 
             # Count query
             count_query = select(func.count(GitHubSource.id)).where(and_(*conditions))
-            count_result = await session.execute(count_query)
-            total = count_result.scalar_one()
+            count_result = await session.exec(count_query)
+            total = count_result.one()
 
             # Data query with pagination
             offset = (page - 1) * limit
@@ -299,8 +299,8 @@ class GitHubSourceService:
                 .offset(offset)
             )
 
-            result = await session.execute(query)
-            sources = list(result.scalars().all())
+            result = await session.exec(query)
+            sources = list(result.all())
 
             return sources, total
 
@@ -334,8 +334,8 @@ class GitHubSourceService:
                     GitHubSource.is_deleted == False
                 )
             )
-            result = await session.execute(query)
-            source = result.scalar_one_or_none()
+            result = await session.exec(query)
+            source = result.one_or_none()
 
             if not source:
                 raise ValueError(f"GitHub source {source_id} not found")
@@ -384,8 +384,8 @@ class GitHubSourceService:
                     GitHubSource.is_deleted == False
                 )
             )
-            result = await session.execute(query)
-            source = result.scalar_one_or_none()
+            result = await session.exec(query)
+            source = result.one_or_none()
 
             if not source:
                 return False
@@ -401,8 +401,8 @@ class GitHubSourceService:
                         Repository.is_deleted == False
                     )
                 )
-                repo_result = await session.execute(repo_query)
-                repositories = repo_result.scalars().all()
+                repo_result = await session.exec(repo_query)
+                repositories = repo_result.all()
 
                 for repo in repositories:
                     repo.is_deleted = True
@@ -517,8 +517,8 @@ class GitHubSourceService:
                     UserSettings.is_deleted == False
                 )
             )
-            result = await session.execute(query)
-            settings = result.scalar_one_or_none()
+            result = await session.exec(query)
+            settings = result.one_or_none()
 
             if settings and settings.global_github_token:
                 return token_encryption.decrypt(settings.global_github_token)
@@ -549,8 +549,8 @@ class GitHubSourceService:
                     Repository.is_deleted == False
                 )
             )
-            existing_result = await session.execute(existing_query)
-            existing_repos = {r.github_id: r for r in existing_result.scalars().all()}
+            existing_result = await session.exec(existing_query)
+            existing_repos = {r.github_id: r for r in existing_result.all()}
 
             # Track which repos we see from GitHub
             seen_github_ids = set()
@@ -651,8 +651,8 @@ class GitHubSourceService:
         """Update source sync status."""
         async with DbContext.get_session_async() as session:
             query = select(GitHubSource).where(GitHubSource.id == source_id)
-            result = await session.execute(query)
-            source = result.scalar_one_or_none()
+            result = await session.exec(query)
+            source = result.one_or_none()
 
             if source:
                 source.sync_status = status.value
@@ -668,8 +668,8 @@ class GitHubSourceService:
         """Update source after successful sync."""
         async with DbContext.get_session_async() as session:
             query = select(GitHubSource).where(GitHubSource.id == source_id)
-            result = await session.execute(query)
-            source = result.scalar_one_or_none()
+            result = await session.exec(query)
+            source = result.one_or_none()
 
             if source:
                 now = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -689,8 +689,8 @@ class GitHubSourceService:
         """Update source after sync error."""
         async with DbContext.get_session_async() as session:
             query = select(GitHubSource).where(GitHubSource.id == source_id)
-            result = await session.execute(query)
-            source = result.scalar_one_or_none()
+            result = await session.exec(query)
+            source = result.one_or_none()
 
             if source:
                 source.sync_status = GitHubSourceSyncStatus.FAILED.value

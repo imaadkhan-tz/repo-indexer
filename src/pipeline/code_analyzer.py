@@ -291,24 +291,29 @@ class CodeAnalyzer:
         detect_issues: bool = False,
         repo_namespace: Optional[str] = None,
         task_id: Optional[str] = None,
+        existing_builder: Optional[GraphBuilder] = None,
     ) -> GraphBuilder:
         """
         Analyze a repository using two-pass approach.
-        
+
         Pass 1: Build symbol table by analyzing all files
         Pass 2: Resolve cross-file references using global symbol table
-        
+
         Args:
             repo_path: Path to the repository root
             files: List of file info dictionaries from discover_files
             detect_issues: Whether to run issue detection
             repo_namespace: Optional namespace for the repository
-            
+            task_id: Optional task UUID string for per-task isolation
+            existing_builder: Optional pre-populated builder (for incremental mode)
+
         Returns:
             GraphBuilder with complete analysis results
         """
         namespace = repo_namespace or str(repo_path)
-        builder = GraphBuilder(repo_namespace=namespace)
+        builder = existing_builder or GraphBuilder(repo_namespace=namespace)
+        if not builder.repo_namespace:
+            builder.repo_namespace = namespace
 
         # Create REPOSITORY root node (like poc-ref)
         self._add_repository_node(builder, repo_path, namespace, task_id=task_id)

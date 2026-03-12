@@ -6,5 +6,6 @@ generating vector representations of code entities.
 """
 
 from .embedder import Embedder
+from .cached_embedder import CachedEmbedder
 
-__all__ = ["Embedder"]
+__all__ = ["Embedder", "CachedEmbedder"]

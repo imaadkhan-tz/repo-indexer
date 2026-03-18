@@ -58,7 +58,7 @@ class ServiceRegistry:
             for attempt in range(1, max_attempts + 1):
                 try:
                     raw_embedder = Embedder(
-                        model_name=settings.embedding_model or "all-MiniLM-L6-v2",
+                        model_name="all-MiniLM-L6-v2",
                         device=None,  # Auto-detect
                         normalize=True,
                     )

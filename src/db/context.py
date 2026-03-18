@@ -37,8 +37,8 @@ class DbContext:
             DbContext.__engine__ = create_async_engine(
                 settings.database_url,
                 echo=False,                    # Set True for SQL debugging
-                pool_size=10,                  # Connections in pool
-                max_overflow=20,               # Extra connections beyond pool_size
+                pool_size=settings.db_pool_size,
+                max_overflow=settings.db_max_overflow,
                 pool_timeout=30,               # Wait time for connection
                 pool_recycle=1800,             # Recycle connections after 30 min
                 pool_pre_ping=True,            # Test connections before use
@@ -52,7 +52,27 @@ class DbContext:
                 autoflush=False,               # Explicit flush control
                 autocommit=False,              # Explicit transaction control
             )
-            
+
+            # Log warnings when connection pool utilization exceeds 80%
+            # Use configured max (pool_size + max_overflow) as the denominator,
+            # not pool.size()/pool.overflow() which return current counts.
+            try:
+                from sqlalchemy import event
+
+                _pool_max = settings.db_pool_size + settings.db_max_overflow
+
+                @event.listens_for(DbContext.__engine__.sync_engine, "checkout")
+                def _on_pool_checkout(dbapi_conn, connection_record, connection_proxy):
+                    pool = DbContext.__engine__.pool
+                    checked_out = pool.checkedout()
+                    if checked_out / _pool_max > 0.8:
+                        logger.warning(
+                            "DB pool pressure: %d/%d connections in use (%.0f%% utilization)",
+                            checked_out, _pool_max, checked_out / _pool_max * 100,
+                        )
+            except Exception as e:
+                logger.debug(f"Could not attach pool monitoring: {e}")
+
             logger.info("Database connection pool initialized")
 
     @staticmethod

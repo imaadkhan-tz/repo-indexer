@@ -39,7 +39,11 @@ class Neo4jSync:
                 from neo4j import GraphDatabase
                 self._driver = GraphDatabase.driver(
                     settings.neo4j_uri,
-                    auth=(settings.neo4j_user, settings.neo4j_password)
+                    auth=(settings.neo4j_user, settings.neo4j_password),
+                    max_transaction_retry_time=settings.neo4j_max_transaction_retry_time,
+                    connection_acquisition_timeout=settings.neo4j_connection_acquisition_timeout,
+                    max_connection_pool_size=settings.neo4j_max_connection_pool_size,
+                    max_connection_lifetime=3600,
                 )
             except Exception as e:
                 logger.error(f"Failed to connect to Neo4j: {e}")
@@ -481,6 +485,18 @@ class Neo4jSync:
             driver = self._get_driver()
 
             with driver.session(database=settings.neo4j_database) as session:
+                # Always exclude REPOSITORY nodes from re-tag — each task creates
+                # its own REPOSITORY node (id includes task_id in hash), so re-tagging
+                # the old one would create duplicates. Delete old REPOSITORY nodes instead.
+                session.run(
+                    """
+                    MATCH (n:Node {task_id: $old_task_id})
+                    WHERE n.node_type = "REPOSITORY"
+                    DETACH DELETE n
+                    """,
+                    {"old_task_id": old_str}
+                )
+
                 if changed_file_paths:
                     result = session.run(
                         """

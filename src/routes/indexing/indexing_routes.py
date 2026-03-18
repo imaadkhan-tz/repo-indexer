@@ -74,6 +74,8 @@ async def create_indexing_task(
         logger.warning(f"Invalid request: {e}")
         if "already active" in str(e):
             raise HTTPException(status_code=409, detail=str(e))
+        if "Too many pending tasks" in str(e) or "pending tasks" in str(e):
+            raise HTTPException(status_code=429, detail=str(e))
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         logger.exception(f"Error creating indexing task: {e}")

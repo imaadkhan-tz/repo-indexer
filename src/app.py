@@ -38,16 +38,25 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     configure_logging()
     logger.info(f"Starting Indexer Service v{__version__}...")
     
-    # Initialize language modules (registers analyzers and detectors)
-    logger.info("Initializing language support...")
-    from src.languages import python, csharp, java
-    logger.info("Language support initialized")
-    
-    # Initialize shared services (embedder, storage clients)
-    logger.info("Initializing shared services...")
-    from src.core.service_registry import ServiceRegistry
-    ServiceRegistry.initialize()
-    logger.info("Shared services initialized")
+    # Initialize token encryption (needed by API for GitHub token handling)
+    from src.utils.encryption import token_encryption
+    if settings.token_encryption_key:
+        token_encryption.initialize(settings.token_encryption_key)
+        logger.info("Token encryption initialized")
+
+    if settings.load_services:
+        # Initialize language modules (registers analyzers and detectors)
+        logger.info("Initializing language support...")
+        from src.languages import python, csharp, java
+        logger.info("Language support initialized")
+
+        # Initialize shared services (embedder, storage clients)
+        logger.info("Initializing shared services...")
+        from src.core.service_registry import ServiceRegistry
+        ServiceRegistry.initialize()
+        logger.info("Shared services initialized")
+    else:
+        logger.info("Skipping language support and shared services (LOAD_SERVICES=false)")
     
     # Initialize database context
     logger.info("Initializing database connection...")
@@ -75,10 +84,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         logger.info("Background indexing worker stopped")
     
     # Shutdown shared services
-    logger.info("Shutting down shared services...")
-    from src.core.service_registry import ServiceRegistry
-    ServiceRegistry.shutdown()
-    logger.info("Shared services shut down")
+    if settings.load_services:
+        logger.info("Shutting down shared services...")
+        from src.core.service_registry import ServiceRegistry
+        ServiceRegistry.shutdown()
+        logger.info("Shared services shut down")
     
     # Close database connections
     logger.info("Closing database connections...")
@@ -140,7 +150,7 @@ def create_app() -> FastAPI:
             }
         return {
             "running": False,
-            "message": "Worker not initialized",
+            "message": "Worker disabled on this container (WORKER_ENABLED=false)",
         }
     
     return app

@@ -38,7 +38,7 @@ class Settings(BaseSettings):
     qdrant_collection_name: str = Field(alias="QDRANT_COLLECTION_NAME", default="code_embeddings")
 
     # Embedding Configuration
-    embedding_model: str = Field(alias="EMBEDDING_MODEL", default="sentence-transformers/all-MiniLM-L6-v2")
+    embedding_model: str = Field(alias="EMBEDDING_MODEL", default="all-MiniLM-L6-v2")
     embedding_dimension: int = Field(alias="EMBEDDING_DIMENSION", default=384)
 
     # Worker Configuration

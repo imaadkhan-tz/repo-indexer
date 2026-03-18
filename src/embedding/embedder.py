@@ -74,7 +74,7 @@ class Embedder:
         self.device = device
 
         logger.info(f"Loading embedding model: {model_name} on {device}")
-        
+
         try:
             self.model = SentenceTransformer(
                 model_name,

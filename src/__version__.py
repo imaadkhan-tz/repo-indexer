@@ -7,4 +7,4 @@ __version_info__ = (0, 2, 1)
 # 0.1.0 - Initial release (multi-language code indexing with Neo4j and Qdrant)
 # 0.1.1 - Add secret scanning and redaction for indexed source code
 # 0.2.0 - Diff-based incremental re-indexing with embedding cache, file dependency tracking, transitive dependency expansion, Neo4j/Qdrant selective sync, graph integrity validation, and incremental metrics
-# 0.2.1 - Fix: bake embedding model into Docker image; fix duplicate key error on GitHub repo sync
+# 0.2.1 - Fix: correct embedding model name for sentence-transformers v5.x; add retry on embedder init; fix duplicate key error on GitHub repo sync

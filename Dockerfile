@@ -19,6 +19,9 @@ COPY . .
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev
 
+# Pre-download the embedding model so it's cached in the image (no network needed at runtime)
+RUN /app/.venv/bin/python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')"
+
 # (optional) compile .pyc in the builder
 RUN /app/.venv/bin/python -m compileall -q /app
 

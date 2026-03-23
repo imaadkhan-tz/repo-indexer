@@ -51,9 +51,9 @@ class IndexingTaskNode(BaseEntityMixin, table=True):
     start_line: Optional[int] = Field(default=None)
     end_line: Optional[int] = Field(default=None)
     
-    # Code Content
-    code_snippet: Optional[str] = Field(default=None, max_length=20000)
-    docstring: Optional[str] = Field(default=None, max_length=10000)
+    # Code Content (TEXT in DB — no length limit)
+    code_snippet: Optional[str] = Field(default=None)
+    docstring: Optional[str] = Field(default=None)
     
     # Language
     language: Optional[str] = Field(default=None, max_length=50)
@@ -63,7 +63,7 @@ class IndexingTaskNode(BaseEntityMixin, table=True):
     
     # Embedding (stored as JSON array, will be pushed to Qdrant)
     embedding_vector: Optional[List[float]] = Field(default=None, sa_column=Column(JSONB))
-    embedding_text: Optional[str] = Field(default=None, max_length=20000)
+    embedding_text: Optional[str] = Field(default=None)  # TEXT in DB
     
     # Sync Status
     pushed_to_neo4j: bool = Field(default=False, index=True)

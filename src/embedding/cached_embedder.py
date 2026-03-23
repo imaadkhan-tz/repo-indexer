@@ -34,9 +34,11 @@ class CachedEmbedder:
     """
 
     def __init__(self, embedder: Embedder):
+        import threading
         self.embedder = embedder
         self.model_name = embedder.model_name
         self._stats: Dict[str, int] = {"hits": 0, "misses": 0}
+        self._stats_lock = threading.Lock()
 
         # Capture the running event loop at construction time (during async app
         # startup) so that worker-thread cache calls can be submitted back to
@@ -68,11 +70,13 @@ class CachedEmbedder:
         # Try cache (sync)
         cached = self._get_cached_sync(content_hash)
         if cached is not None:
-            self._stats["hits"] += 1
+            with self._stats_lock:
+                self._stats["hits"] += 1
             return np.array(cached, dtype=np.float32)
 
         # Cache miss — compute embedding
-        self._stats["misses"] += 1
+        with self._stats_lock:
+            self._stats["misses"] += 1
         vec = self.embedder.embed(text)
         if vec is None:
             return None
@@ -190,8 +194,9 @@ class CachedEmbedder:
                 miss_indices.append(i)
                 miss_texts.append(text)
 
-        self._stats["hits"] += len(cached_map)
-        self._stats["misses"] += len(miss_texts)
+        with self._stats_lock:
+            self._stats["hits"] += len(cached_map)
+            self._stats["misses"] += len(miss_texts)
 
         # Compute embeddings for misses
         new_embeddings: Dict[str, np.ndarray] = {}

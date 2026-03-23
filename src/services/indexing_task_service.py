@@ -531,6 +531,63 @@ class IndexingTaskService:
             await session.commit()
             return len(stale_tasks)
 
+    async def recover_orphaned_tasks(self, stale_threshold_minutes: int = 10) -> int:
+        """
+        Recover tasks stuck in a processing state with no worker assigned.
+
+        This handles the case where a container crashes/restarts mid-pipeline:
+        the finally block in _process_task clears worker_id/locked_at, but the
+        status remains in a non-terminal processing state (e.g. PARSING, CLONING).
+        Since get_next_pending_task only picks up PENDING tasks, these become zombies.
+
+        Condition: non-terminal status + no worker_id + modified_on older than threshold.
+        The time guard prevents false positives during normal task pickup.
+
+        Returns:
+            Number of tasks recovered
+        """
+        from datetime import timedelta
+
+        terminal_statuses = [
+            IndexingTaskStatus.COMPLETED.value,
+            IndexingTaskStatus.FAILED.value,
+            IndexingTaskStatus.CANCELLED.value,
+            IndexingTaskStatus.PENDING.value,
+        ]
+
+        threshold = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=stale_threshold_minutes)
+
+        async with DbContext.get_session_async() as session:
+            query = select(IndexingTask).where(
+                and_(
+                    IndexingTask.worker_id == None,
+                    IndexingTask.status.not_in(terminal_statuses),
+                    IndexingTask.is_deleted == False,
+                    IndexingTask.modified_on < threshold,
+                )
+            )
+
+            result = await session.exec(query)
+            orphaned_tasks = list(result.all())
+
+            if not orphaned_tasks:
+                return 0
+
+            for task in orphaned_tasks:
+                logger.warning(
+                    f"Recovering orphaned task {task.id} "
+                    f"(status={task.status}, modified_on={task.modified_on}, repo={task.repo_name})"
+                )
+                task.status = IndexingTaskStatus.PENDING.value
+                task.current_step = None
+                task.progress_percent = 0
+                task.started_at = None
+                task.processed_files = 0
+                session.add(task)
+
+            await session.commit()
+            return len(orphaned_tasks)
+
     async def retry_task(
         self,
         task_id: UUID,

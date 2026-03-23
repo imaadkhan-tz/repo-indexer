@@ -5,6 +5,7 @@ This module provides centralized initialization and access to shared
 services like embedders and storage clients.
 """
 import logging
+import time
 from typing import Optional
 
 from ..embedding.embedder import Embedder, EMBEDDINGS_AVAILABLE
@@ -51,19 +52,27 @@ class ServiceRegistry:
         else:
             logger.warning("TOKEN_ENCRYPTION_KEY not set - tokens will not be encrypted")
         
-        # Initialize embedder if available
+        # Initialize embedder if available (retry once after 15s in case networking isn't ready yet)
         if EMBEDDINGS_AVAILABLE:
-            try:
-                raw_embedder = Embedder(
-                    model_name=settings.embedding_model or "all-MiniLM-L6-v2",
-                    device=None,  # Auto-detect
-                    normalize=True,
-                )
-                cls._embedder = CachedEmbedder(raw_embedder)
-                logger.info(f"Embedder initialized with cache: {cls._embedder}")
-            except Exception as e:
-                logger.warning(f"Failed to initialize embedder: {e}")
-                cls._embedder = None
+            max_attempts = 2
+            for attempt in range(1, max_attempts + 1):
+                try:
+                    raw_embedder = Embedder(
+                        model_name="all-MiniLM-L6-v2",
+                        device=None,  # Auto-detect
+                        normalize=True,
+                    )
+                    cls._embedder = CachedEmbedder(raw_embedder)
+                    logger.info(f"Embedder initialized with cache: {cls._embedder}")
+                    break
+                except Exception as e:
+                    if attempt < max_attempts:
+                        logger.warning(f"Failed to initialize embedder (attempt {attempt}/{max_attempts}): {e}")
+                        logger.info("Retrying in 15 seconds (waiting for network to be ready)...")
+                        time.sleep(15)
+                    else:
+                        logger.warning(f"Failed to initialize embedder after {max_attempts} attempts: {e}")
+                        cls._embedder = None
         else:
             logger.info("Embeddings not available - install sentence-transformers for vector support")
         

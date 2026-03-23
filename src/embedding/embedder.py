@@ -6,6 +6,7 @@ sentence-transformers for generating high-quality code embeddings.
 """
 
 import logging
+from pathlib import Path
 from typing import Optional, List
 
 try:
@@ -73,16 +74,18 @@ class Embedder:
             device = "cuda" if (torch and torch.cuda.is_available()) else "cpu"
         self.device = device
 
-        logger.info(f"Loading embedding model: {model_name} on {device}")
-        
+        # Check for bundled local model first (works offline in Docker/K8s)
+        resolved = self._resolve_model_path(model_name)
+        logger.info(f"Loading embedding model: {resolved} on {device}")
+
         try:
             self.model = SentenceTransformer(
-                model_name,
+                resolved,
                 device=device,
                 trust_remote_code=True
             )
         except Exception as e:
-            logger.error(f"Failed to load model {model_name}: {e}")
+            logger.error(f"Failed to load model {resolved}: {e}")
             raise
 
         # Enable FP16 on GPU for faster inference
@@ -92,6 +95,16 @@ class Embedder:
                 logger.info("Enabled FP16 for GPU inference")
             except Exception as e:
                 logger.warning(f"Failed to enable FP16, using FP32: {e}")
+
+    @staticmethod
+    def _resolve_model_path(model_name: str) -> str:
+        """Use bundled local model if available, otherwise fall back to HF model name."""
+        for base in [Path("models"), Path("/app/models")]:
+            local = base / model_name
+            if local.is_dir() and (local / "config.json").exists():
+                logger.info(f"Using bundled model at {local}")
+                return str(local)
+        return model_name
 
     @property
     def dim(self) -> int:

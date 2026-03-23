@@ -43,7 +43,6 @@ from .code_analyzer import CodeAnalyzer
 from .storage_sync import Neo4jSync, QdrantSync
 from ..graph import GraphBuilder
 from ..embedding.embedder import EMBEDDINGS_AVAILABLE
-from ..core.service_registry import ServiceRegistry
 from ..core.models.enums import EdgeType
 
 # Import embedder for vector generation
@@ -77,7 +76,8 @@ class IndexingPipeline:
         self.task_id = task_id
         self.git_ops = GitOperations()
         
-        # Get shared service instances from registry
+        # Get shared service instances from registry (lazy import to avoid circular dependency)
+        from ..core.service_registry import ServiceRegistry
         embedder = ServiceRegistry.get_embedder()
         self.code_analyzer = CodeAnalyzer(embedder=embedder)
         self.neo4j_sync = ServiceRegistry.get_neo4j_sync()
@@ -191,18 +191,30 @@ class IndexingPipeline:
             logger.exception(f"Pipeline failed for task {self.task_id}: {e}")
             await self._handle_step_error(IndexingTaskStatus.FAILED, e)
             return False
+        finally:
+            # Always clean up clone directory if it exists (handles early failures
+            # before the CLEANUP step runs)
+            await self._ensure_clone_cleaned_up()
     
     def _get_resume_step(self, task: IndexingTask) -> str:
         """Determine which step to resume from."""
         # If pending, start from beginning
         if task.status == IndexingTaskStatus.PENDING.value:
             return IndexingTaskStatus.CLONING.value
-        
+
         # If failed, resume from error step
         if task.status == IndexingTaskStatus.FAILED.value:
-            return task.error_step or IndexingTaskStatus.CLONING.value
-        
+            resume = task.error_step or IndexingTaskStatus.CLONING.value
+            # SYNC_QDRANT was merged into SYNC_NEO4J (_step_sync_all).
+            # Tasks that failed at SYNC_QDRANT should resume from SYNC_NEO4J
+            # which re-runs both syncs (both are idempotent).
+            if resume == IndexingTaskStatus.SYNC_QDRANT.value:
+                resume = IndexingTaskStatus.SYNC_NEO4J.value
+            return resume
+
         # Otherwise, resume from current step
+        if task.status == IndexingTaskStatus.SYNC_QDRANT.value:
+            return IndexingTaskStatus.SYNC_NEO4J.value
         return task.status
     
     async def _handle_step_error(self, status: IndexingTaskStatus, error: Exception) -> None:
@@ -432,8 +444,8 @@ class IndexingPipeline:
                         dependencies.append(
                             IndexingTaskFileDependency(
                                 task_id=self.task_id,
-                                source_file_path=src_file,
-                                target_file_path=dst_file,
+                                source_file_path=src_file[:2000],
+                                target_file_path=dst_file[:2000],
                             )
                         )
 
@@ -587,7 +599,7 @@ class IndexingPipeline:
             file_records.append(
                 IndexingTaskFile(
                     task_id=self.task_id,
-                    file_path=path,
+                    file_path=path[:2000],
                     language=file_info["language"],
                     file_size=file_info.get("size"),
                     file_hash=current_hash,
@@ -603,7 +615,7 @@ class IndexingPipeline:
                     file_records.append(
                         IndexingTaskFile(
                             task_id=self.task_id,
-                            file_path=prev_path,
+                            file_path=prev_path[:2000],
                             file_hash=prev_hash,
                             status=FileProcessingStatus.SKIPPED.value,
                             change_status=FileChangeStatus.DELETED.value,
@@ -1289,14 +1301,17 @@ class IndexingPipeline:
         async with DbContext.get_session_async() as session:
             # Add nodes
             for node_data in nodes:
+                raw_name = node_data["name"]
+                raw_qname = node_data.get("qualified_name")
+                raw_fpath = node_data.get("file_path")
                 node = IndexingTaskNode(
                     task_id=self.task_id,
                     file_id=file_id,
-                    node_id=node_data["id"],
+                    node_id=node_data["id"][:500],
                     node_type=node_data["type"],
-                    name=node_data["name"],
-                    qualified_name=node_data.get("qualified_name"),
-                    file_path=node_data.get("file_path"),
+                    name=raw_name[:500] if raw_name else raw_name,
+                    qualified_name=raw_qname[:1000] if raw_qname else raw_qname,
+                    file_path=raw_fpath[:2000] if raw_fpath else raw_fpath,
                     start_line=node_data.get("start_line"),
                     end_line=node_data.get("end_line"),
                     code_snippet=node_data.get("code_snippet"),
@@ -1321,15 +1336,18 @@ class IndexingPipeline:
             
             # Add issues
             for issue_data in issues:
+                raw_message = issue_data["message"]
+                raw_file_path = issue_data.get("file_path")
+                raw_snippet = issue_data.get("code_snippet")
                 issue = IndexingTaskIssue(
                     task_id=self.task_id,
                     file_id=file_id,
-                    issue_type=issue_data["type"],
+                    issue_type=issue_data["type"][:100],
                     severity=issue_data.get("severity", IssueSeverity.LOW.value),
-                    message=issue_data["message"],
-                    file_path=issue_data.get("file_path"),
+                    message=raw_message[:2000] if raw_message else raw_message,
+                    file_path=raw_file_path[:2000] if raw_file_path else raw_file_path,
                     line_number=issue_data.get("line_number"),
-                    code_snippet=issue_data.get("code_snippet"),
+                    code_snippet=raw_snippet[:5000] if raw_snippet else raw_snippet,
                 )
                 session.add(issue)
             
@@ -1395,7 +1413,7 @@ class IndexingPipeline:
                 node_type=node_info.kind.value,
                 name=node_info.name[:500] if node_info.name else node_info.name,
                 qualified_name=node_info.qname[:1000] if node_info.qname else node_info.qname,
-                file_path=node_info.file,
+                file_path=node_info.file[:2000] if node_info.file else node_info.file,
                 start_line=node_info.span.start_line if node_info.span else None,
                 end_line=node_info.span.end_line if node_info.span else None,
                 code_snippet=code_snippet,
@@ -1417,11 +1435,11 @@ class IndexingPipeline:
                 node_type="CONTENT",
                 name=f"content_{content.owner_qname}"[:500],
                 qualified_name=f"{content.owner_qname}.__content__"[:1000],
-                file_path=content.file,
+                file_path=content.file[:2000] if content.file else None,
                 start_line=None,
                 end_line=None,
-                code_snippet=content.code,  # Full code, no truncation
-                docstring=content.docstring,  # Full docstring, no truncation
+                code_snippet=content.code[:20000] if content.code else None,
+                docstring=content.docstring[:10000] if content.docstring else None,
                 language=content.language,
                 properties={
                     "owner_id": content.owner_id,
@@ -1429,7 +1447,7 @@ class IndexingPipeline:
                     "owner_qname": content.owner_qname,
                 },
                 embedding_vector=vector_by_content_id[content.id].embedding if content.id in vector_by_content_id else None,
-                embedding_text=content.text_for_embedding,  # Full text, no truncation
+                embedding_text=content.text_for_embedding[:20000] if content.text_for_embedding else None,
             )
             node_batch.append(content_node)
 
@@ -1465,10 +1483,10 @@ class IndexingPipeline:
                 file_id=None,
                 issue_type=issue.category.value if hasattr(issue, 'category') else "UNKNOWN",
                 severity=issue.severity.value if hasattr(issue, 'severity') else IssueSeverity.LOW.value,
-                message=issue.message,
-                file_path=issue.file if hasattr(issue, 'file') else None,
+                message=issue.message[:2000] if issue.message else None,
+                file_path=(issue.file[:2000] if issue.file else None) if hasattr(issue, 'file') else None,
                 line_number=issue.span.start_line if issue.span else None,
-                code_snippet=issue.metadata.get("code_snippet") if issue.metadata else None,
+                code_snippet=(issue.metadata.get("code_snippet") or "")[:5000] if issue.metadata else None,
             )
             for issue in builder.issues
         ]
@@ -1760,6 +1778,7 @@ class IndexingPipeline:
 
         # Add embedding cache stats if available
         from ..embedding.cached_embedder import CachedEmbedder
+        from ..core.service_registry import ServiceRegistry
         embedder = ServiceRegistry.get_embedder()
         if isinstance(embedder, CachedEmbedder):
             cache_stats = embedder.get_stats()
@@ -1794,6 +1813,22 @@ class IndexingPipeline:
             IndexingTaskStatus.CLEANUP,
             clone_path=None,
         )
+
+    async def _ensure_clone_cleaned_up(self) -> None:
+        """
+        Safety-net clone cleanup — runs in finally block after pipeline completes or fails.
+        If the CLEANUP step already ran, this is a no-op (clone_path already cleared).
+        If the pipeline failed before CLEANUP, this removes the clone directory.
+        """
+        try:
+            task = await indexing_task_service.get_task(self.task_id)
+            if task and task.clone_path:
+                clone_path = Path(task.clone_path)
+                if clone_path.exists():
+                    shutil.rmtree(clone_path)
+                    logger.info(f"Safety-net cleanup: removed clone directory {clone_path}")
+        except Exception as e:
+            logger.debug(f"Safety-net clone cleanup failed (non-fatal): {e}")
     
     async def _update_final_stats(self) -> None:
         """Update final statistics after completion."""
@@ -1801,6 +1836,7 @@ class IndexingPipeline:
 
         # Collect embedding cache stats for all runs (not just incremental)
         from ..embedding.cached_embedder import CachedEmbedder
+        from ..core.service_registry import ServiceRegistry
         embedder = ServiceRegistry.get_embedder()
         cache_stats = {}
         if isinstance(embedder, CachedEmbedder):

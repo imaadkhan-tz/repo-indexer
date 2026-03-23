@@ -19,10 +19,11 @@ from ..utils.settings import settings
 logger = logging.getLogger(__name__)
 
 
+
 class Neo4jSync:
     """
     Syncs nodes and edges to Neo4j graph database.
-    
+
     Reads from PostgreSQL intermediate tables and pushes
     to Neo4j in batches, updating sync status as it goes.
     """
@@ -44,6 +45,7 @@ class Neo4jSync:
                     connection_acquisition_timeout=settings.neo4j_connection_acquisition_timeout,
                     max_connection_pool_size=settings.neo4j_max_connection_pool_size,
                     max_connection_lifetime=3600,
+                    liveness_check_timeout=60,
                 )
             except Exception as e:
                 logger.error(f"Failed to connect to Neo4j: {e}")
@@ -926,4 +928,8 @@ class QdrantSync:
     def close(self):
         """Close the Qdrant client."""
         if self._client:
+            try:
+                self._client.close()
+            except Exception:
+                pass
             self._client = None

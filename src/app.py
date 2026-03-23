@@ -63,12 +63,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     DbContext.initialize()
     logger.info("Database connection initialized")
     
-    # Start background worker
-    logger.info("Starting background indexing worker...")
-    _indexing_worker = IndexingWorker()
-    # Create background task instead of awaiting (which blocks forever)
-    asyncio.create_task(_indexing_worker.start())
-    logger.info("Background indexing worker started")
+    # Start background worker (only if enabled — disabled on API-only containers)
+    if settings.worker_enabled:
+        logger.info("Starting background indexing worker...")
+        _indexing_worker = IndexingWorker()
+        asyncio.create_task(_indexing_worker.start())
+        logger.info("Background indexing worker started")
+    else:
+        logger.info("Background worker disabled (WORKER_ENABLED=false)")
     
     logger.info("Indexer Service started successfully")
     

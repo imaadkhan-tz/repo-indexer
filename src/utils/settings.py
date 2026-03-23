@@ -41,13 +41,13 @@ class Settings(BaseSettings):
     qdrant_collection_name: str = Field(alias="QDRANT_COLLECTION_NAME", default="code_embeddings")
 
     # Embedding Configuration
-    embedding_model: str = Field(alias="EMBEDDING_MODEL", default="sentence-transformers/all-MiniLM-L6-v2")
+    embedding_model: str = Field(alias="EMBEDDING_MODEL", default="all-MiniLM-L6-v2")
     embedding_dimension: int = Field(alias="EMBEDDING_DIMENSION", default=384)
 
     # Worker Configuration
     worker_poll_interval_seconds: int = Field(alias="WORKER_POLL_INTERVAL_SECONDS", default=5, ge=1)
     worker_enabled: bool = Field(alias="WORKER_ENABLED", default=True)
-    worker_health_port: int = Field(alias="WORKER_HEALTH_PORT", default=8081, ge=1024, le=65535)
+    worker_health_port: int = Field(alias="WORKER_HEALTH_PORT", default=8082, ge=1024, le=65535)
     max_concurrent_tasks: int = Field(alias="MAX_CONCURRENT_TASKS", default=1, ge=1, le=16)
 
     # Service loading (API containers don't need embedder/Neo4j/Qdrant)
@@ -75,8 +75,8 @@ class Settings(BaseSettings):
     # Pipeline step timeouts (seconds)
     step_timeout_cloning: int = Field(alias="STEP_TIMEOUT_CLONING", default=300, ge=60, le=1800)
     step_timeout_parsing: int = Field(alias="STEP_TIMEOUT_PARSING", default=1800, ge=300, le=7200)
-    step_timeout_sync_neo4j: int = Field(alias="STEP_TIMEOUT_SYNC_NEO4J", default=600, ge=60, le=3600)
-    step_timeout_sync_qdrant: int = Field(alias="STEP_TIMEOUT_SYNC_QDRANT", default=600, ge=60, le=3600)
+    step_timeout_sync_neo4j: int = Field(alias="STEP_TIMEOUT_SYNC_NEO4J", default=3600, ge=60, le=3600)
+    step_timeout_sync_qdrant: int = Field(alias="STEP_TIMEOUT_SYNC_QDRANT", default=3600, ge=60, le=3600)
     step_timeout_default: int = Field(alias="STEP_TIMEOUT_DEFAULT", default=300, ge=60, le=3600)
 
     # Git Clone Configuration

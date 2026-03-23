@@ -79,7 +79,7 @@ async def create_indexing_task(
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         logger.exception(f"Error creating indexing task: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to create task: {str(e)}")
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")
 
 
 @router.get(
@@ -128,7 +128,7 @@ async def list_indexing_tasks(
 
     except Exception as e:
         logger.exception(f"Error listing indexing tasks: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to list tasks: {str(e)}")
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")
 
 
 @router.get(
@@ -166,7 +166,7 @@ async def get_indexing_task(
         raise
     except Exception as e:
         logger.exception(f"Error getting task {task_id}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to get task: {str(e)}")
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")
 
 
 @router.get(
@@ -203,7 +203,7 @@ async def get_task_status(
         raise
     except Exception as e:
         logger.exception(f"Error getting task status {task_id}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")
 
 
 @router.post(
@@ -255,7 +255,7 @@ async def retry_indexing_task(
         raise
     except Exception as e:
         logger.exception(f"Error retrying task {task_id}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")
 
 
 @router.delete(
@@ -293,7 +293,7 @@ async def cancel_indexing_task(
         raise HTTPException(status_code=409, detail=str(e))
     except Exception as e:
         logger.exception(f"Error cancelling task {task_id}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")
 
 
 @router.get(
@@ -339,7 +339,7 @@ async def get_task_files(
 
     except Exception as e:
         logger.exception(f"Error getting files for task {task_id}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")
 
 
 @router.get(
@@ -381,7 +381,7 @@ async def get_task_issues(
 
     except Exception as e:
         logger.exception(f"Error getting issues for task {task_id}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")
 
 
 @router.get(
@@ -416,7 +416,7 @@ async def get_task_stats(
         raise
     except Exception as e:
         logger.exception(f"Error getting stats for task {task_id}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")
 
 
 @router.post(
@@ -456,4 +456,4 @@ async def validate_task_ownership(
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         logger.exception(f"Error validating task ownership: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to validate task ownership: {str(e)}")
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")

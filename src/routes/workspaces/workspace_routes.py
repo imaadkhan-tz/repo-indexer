@@ -88,7 +88,7 @@ async def list_workspaces(
 
     except Exception as e:
         logger.exception(f"Error listing workspaces for user {user_id}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to list workspaces: {str(e)}")
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")
 
 
 @router.post(
@@ -132,7 +132,7 @@ async def create_workspace(
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         logger.exception(f"Error creating workspace: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to create workspace: {str(e)}")
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")
 
 
 @router.get(
@@ -170,7 +170,7 @@ async def get_workspace(
         raise
     except Exception as e:
         logger.exception(f"Error getting workspace {workspace_id}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to get workspace: {str(e)}")
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")
 
 
 @router.put(
@@ -218,7 +218,7 @@ async def update_workspace(
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         logger.exception(f"Error updating workspace {workspace_id}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to update workspace: {str(e)}")
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")
 
 
 @router.delete(
@@ -256,7 +256,7 @@ async def delete_workspace(
         raise
     except Exception as e:
         logger.exception(f"Error deleting workspace {workspace_id}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to delete workspace: {str(e)}")
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")
 
 
 @router.get(
@@ -326,7 +326,7 @@ async def list_workspace_repositories(
         raise
     except Exception as e:
         logger.exception(f"Error listing repositories for workspace {workspace_id}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to list repositories: {str(e)}")
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")
 
 
 @router.post(
@@ -377,7 +377,7 @@ async def add_repository_to_workspace(
         raise
     except Exception as e:
         logger.exception(f"Error adding repository to workspace {workspace_id}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to add repository: {str(e)}")
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")
 
 
 @router.delete(
@@ -418,4 +418,4 @@ async def remove_repository_from_workspace(
         raise
     except Exception as e:
         logger.exception(f"Error removing repository from workspace {workspace_id}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to remove repository: {str(e)}")
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")

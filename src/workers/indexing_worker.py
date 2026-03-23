@@ -65,6 +65,9 @@ class IndexingWorker:
         stale_count = await indexing_task_service.cleanup_stale_locks()
         if stale_count:
             logger.info(f"Released {stale_count} stale task locks")
+        orphan_count = await indexing_task_service.recover_orphaned_tasks()
+        if orphan_count:
+            logger.info(f"Recovered {orphan_count} orphaned tasks back to PENDING")
 
         while self._running:
             try:

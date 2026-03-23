@@ -541,16 +541,22 @@ class GitHubSourceService:
         removed = 0
 
         async with DbContext.get_session_async() as session:
-            # Get existing repos for this source
+            # Get existing repos for this source (including soft-deleted, so we can re-activate them)
             existing_query = select(Repository).where(
                 and_(
                     Repository.github_source_id == source.id,
                     Repository.user_id == user_id,
-                    Repository.is_deleted == False
                 )
             )
             existing_result = await session.exec(existing_query)
             existing_repos = {r.github_id: r for r in existing_result.all()}
+
+            # Also index all user repos by URL to catch cross-source duplicates
+            all_user_repos_query = select(Repository).where(
+                Repository.user_id == user_id,
+            )
+            all_user_repos_result = await session.exec(all_user_repos_query)
+            existing_by_url = {r.url: r for r in all_user_repos_result.all()}
 
             # Track which repos we see from GitHub
             seen_github_ids = set()
@@ -563,15 +569,28 @@ class GitHubSourceService:
                 metadata = GitHubAPIClient.extract_repo_metadata(repo_data)
 
                 if github_id in existing_repos:
-                    # Update existing repo
+                    # Update existing repo (re-activate if soft-deleted)
                     repo = existing_repos[github_id]
                     self._update_repo_from_metadata(repo, metadata)
+                    repo.is_deleted = False
+                    repo.last_synced_at = now
+                    repo.modified_on = now
+                    session.add(repo)
+                    updated += 1
+                elif metadata["url"] in existing_by_url:
+                    # Repo exists under a different source or was soft-deleted — adopt it
+                    repo = existing_by_url[metadata["url"]]
+                    self._update_repo_from_metadata(repo, metadata)
+                    repo.github_source_id = source.id
+                    repo.github_id = github_id
+                    repo.is_deleted = False
+                    repo.source_type = RepositorySourceType.GITHUB_SYNC.value
                     repo.last_synced_at = now
                     repo.modified_on = now
                     session.add(repo)
                     updated += 1
                 else:
-                    # Create new repo
+                    # Truly new repo
                     repo = Repository(
                         user_id=user_id,
                         github_source_id=source.id,
@@ -597,7 +616,7 @@ class GitHubSourceService:
 
             # Mark repos that no longer exist on GitHub
             for github_id, repo in existing_repos.items():
-                if github_id not in seen_github_ids:
+                if github_id not in seen_github_ids and not repo.is_deleted:
                     repo.is_deleted = True
                     repo.modified_on = now
                     session.add(repo)

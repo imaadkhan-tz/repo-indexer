@@ -1,7 +1,7 @@
 """
 Minimal health server for the standalone worker container.
 
-Runs alongside IndexingWorker on a separate port (default 8081).
+Runs alongside IndexingWorker on a separate port (default 8082).
 Reports unhealthy if the worker hasn't polled recently.
 Uses stdlib asyncio — no external dependencies required.
 """
@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 class WorkerHealthServer:
     """Lightweight HTTP health server for container orchestration probes."""
 
-    def __init__(self, worker, port: int = 8081):
+    def __init__(self, worker, port: int = 8082):
         """
         Args:
             worker: IndexingWorker instance to monitor

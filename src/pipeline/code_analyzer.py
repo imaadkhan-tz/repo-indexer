@@ -609,6 +609,7 @@ class CodeAnalyzer:
             from ..utils.settings import settings
             max_workers = min(settings.thread_pool_max_workers, len(files))
             results = []
+            failed_count = 0
 
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
                 futures = {executor.submit(analyze_single_file, f): f for f in files}
@@ -622,6 +623,14 @@ class CodeAnalyzer:
                     result = future.result()
                     if result:
                         results.append(result)
+                    else:
+                        failed_count += 1
+
+            if failed_count:
+                logger.warning(
+                    f"Pass {pass_number} ({language}): {failed_count}/{len(files)} files failed analysis "
+                    f"({len(files) - failed_count} succeeded)"
+                )
 
             return results
 

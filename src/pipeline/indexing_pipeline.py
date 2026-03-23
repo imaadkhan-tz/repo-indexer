@@ -1208,7 +1208,7 @@ class IndexingPipeline:
                         file_path=issue_file_path,
                         line_number=prev_issue.line_number,
                         column_number=prev_issue.column_number,
-                        code_snippet=prev_issue.code_snippet,
+                        code_snippet=prev_issue.code_snippet[:5000] if prev_issue.code_snippet else None,
                     )
                     issue_batch.append(new_issue)
 
@@ -1302,7 +1302,7 @@ class IndexingPipeline:
                     message=issue_data["message"],
                     file_path=issue_data.get("file_path"),
                     line_number=issue_data.get("line_number"),
-                    code_snippet=issue_data.get("code_snippet"),
+                    code_snippet=issue_data.get("code_snippet", "")[:5000] if issue_data.get("code_snippet") else None,
                 )
                 session.add(issue)
             
@@ -1450,7 +1450,7 @@ class IndexingPipeline:
                 message=issue.message,
                 file_path=issue.file if hasattr(issue, 'file') else None,
                 line_number=issue.span.start_line if issue.span else None,
-                code_snippet=issue.metadata.get("code_snippet") if issue.metadata else None,
+                code_snippet=(issue.metadata.get("code_snippet") or "")[:5000] if issue.metadata else None,
             )
             for issue in builder.issues
         ]

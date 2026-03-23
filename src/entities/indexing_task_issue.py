@@ -64,7 +64,7 @@ class IndexingTaskIssue(BaseEntityMixin, table=True):
     column_number: Optional[int] = Field(default=None)
     
     # Code Context
-    code_snippet: Optional[str] = Field(default=None, max_length=1000)
+    code_snippet: Optional[str] = Field(default=None, max_length=5000)
     
     # Relationship
     task: "IndexingTask" = Relationship(back_populates="issues")

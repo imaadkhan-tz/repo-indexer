@@ -35,4 +35,5 @@ class BaseEntityMixin(SQLModel, table=False):
     modified_on: datetime = Field(
         default_factory=utcnow,
         sa_type=DateTime(timezone=False),
+        sa_column_kwargs={"onupdate": utcnow},
     )

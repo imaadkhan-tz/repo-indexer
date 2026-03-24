@@ -110,6 +110,11 @@ async def list_indexing_tasks(
     Returns:
         Paginated list of tasks
     """
+    if status:
+        valid_statuses = {s.value for s in IndexingTaskStatus}
+        if status not in valid_statuses:
+            raise HTTPException(status_code=400, detail=f"Invalid status '{status}'. Valid values: {', '.join(sorted(valid_statuses))}")
+
     try:
         tasks, total = await indexing_task_service.list_tasks(
             user_id=user_id,

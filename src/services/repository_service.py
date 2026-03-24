@@ -87,7 +87,7 @@ class RepositoryService:
             Repository name
         """
         # Remove trailing .git and /
-        url = url.rstrip('/').rstrip('.git')
+        url = url.rstrip('/').removesuffix('.git')
 
         # Handle SSH URLs (git@github.com:owner/repo)
         if url.startswith('git@'):
@@ -115,7 +115,7 @@ class RepositoryService:
             Owner name or None
         """
         # Remove trailing .git and /
-        url = url.rstrip('/').rstrip('.git')
+        url = url.rstrip('/').removesuffix('.git')
 
         # Handle SSH URLs
         if url.startswith('git@'):
@@ -344,7 +344,8 @@ class RepositoryService:
                 base_conditions.append(Repository.github_source_id == github_source_id)
 
             if search:
-                search_pattern = f"%{search}%"
+                safe_search = search.replace("%", "\\%").replace("_", "\\_")
+                search_pattern = f"%{safe_search}%"
                 base_conditions.append(
                     or_(
                         Repository.name.ilike(search_pattern),

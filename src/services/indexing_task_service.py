@@ -338,8 +338,9 @@ class IndexingTaskService:
                 count_query = count_query.where(IndexingTask.status == status)
 
             if repo_name:
-                query = query.where(IndexingTask.repo_name.ilike(f"%{repo_name}%"))
-                count_query = count_query.where(IndexingTask.repo_name.ilike(f"%{repo_name}%"))
+                safe_name = repo_name.replace("%", "\\%").replace("_", "\\_")
+                query = query.where(IndexingTask.repo_name.ilike(f"%{safe_name}%"))
+                count_query = count_query.where(IndexingTask.repo_name.ilike(f"%{safe_name}%"))
 
             if repository_id:
                 query = query.where(IndexingTask.repository_id == repository_id)

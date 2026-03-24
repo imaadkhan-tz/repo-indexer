@@ -19,7 +19,7 @@ class UserSettings(BaseEntityMixin, table=True):
     __table_args__ = {"schema": settings.database_schema}
 
     # User identifier (unique per user)
-    user_id: str = Field(nullable=False, index=True, max_length=255)
+    user_id: str = Field(nullable=False, unique=True, index=True, max_length=255)
 
     # Global GitHub token (encrypted)
     global_github_token: Optional[str] = Field(default=None)

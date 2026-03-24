@@ -18,8 +18,10 @@ class IssueSeverity(str, Enum):
     """Severity levels for code issues."""
     INFO = "INFO"
     LOW = "LOW"
+    WARNING = "WARNING"
     MEDIUM = "MEDIUM"
     HIGH = "HIGH"
+    ERROR = "ERROR"
     CRITICAL = "CRITICAL"
 
 

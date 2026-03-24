@@ -135,7 +135,7 @@ class IndexingPipeline:
                     self.task_id,
                     status,
                     current_step=status.value,
-                    progress_percent=progress - 10,  # Start of step
+                    progress_percent=max(0, progress - 10),  # Start of step
                 )
 
                 # Execute step with timing and timeout

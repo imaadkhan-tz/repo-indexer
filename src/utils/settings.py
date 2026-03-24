@@ -29,7 +29,7 @@ class Settings(BaseSettings):
     # Neo4j Configuration
     neo4j_uri: str = Field(alias="NEO4J_URI", default="bolt://localhost:7687")
     neo4j_user: str = Field(alias="NEO4J_USER", default="neo4j")
-    neo4j_password: str = Field(alias="NEO4J_PASSWORD", default="password")
+    neo4j_password: Optional[str] = Field(alias="NEO4J_PASSWORD", default=None)
     neo4j_database: str = Field(alias="NEO4J_DATABASE", default="neo4j")
     neo4j_max_transaction_retry_time: int = Field(alias="NEO4J_MAX_TRANSACTION_RETRY_TIME", default=30, ge=5, le=120)
     neo4j_connection_acquisition_timeout: int = Field(alias="NEO4J_CONNECTION_ACQUISITION_TIMEOUT", default=30, ge=5, le=120)
@@ -197,7 +197,7 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(
         env_file=EnvUtils.get_env_file_path(),
-        extra="allow"
+        extra="ignore"
     )
 
 

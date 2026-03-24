@@ -6,6 +6,7 @@ to their corresponding analyzer classes.
 """
 
 import logging
+import threading
 from pathlib import Path
 from typing import Dict, List, Optional, Type
 
@@ -46,6 +47,7 @@ class LanguageRegistry:
         self._extension_to_analyzer: Dict[str, Type[BaseLanguageAnalyzer]] = {}
         self._language_to_analyzer: Dict[str, Type[BaseLanguageAnalyzer]] = {}
         self._language_to_extensions: Dict[str, List[str]] = {}
+        self._lock = threading.Lock()
         self._initialized = True
 
     def register(
@@ -63,23 +65,24 @@ class LanguageRegistry:
             extensions: List of file extensions (e.g., ['.py', '.pyx'])
         """
         language_name = language_name.lower()
-        
-        # Avoid duplicate registration
-        if language_name in self._language_to_analyzer:
-            logger.debug(f"Language '{language_name}' already registered, skipping")
-            return
 
-        # Register language name to analyzer
-        self._language_to_analyzer[language_name] = analyzer_class
+        with self._lock:
+            # Avoid duplicate registration
+            if language_name in self._language_to_analyzer:
+                logger.debug(f"Language '{language_name}' already registered, skipping")
+                return
 
-        # Register extensions
-        self._language_to_extensions[language_name] = extensions
+            # Register language name to analyzer
+            self._language_to_analyzer[language_name] = analyzer_class
 
-        # Register each extension to analyzer
-        for ext in extensions:
-            if not ext.startswith('.'):
-                ext = '.' + ext
-            self._extension_to_analyzer[ext.lower()] = analyzer_class
+            # Register extensions
+            self._language_to_extensions[language_name] = extensions
+
+            # Register each extension to analyzer
+            for ext in extensions:
+                if not ext.startswith('.'):
+                    ext = '.' + ext
+                self._extension_to_analyzer[ext.lower()] = analyzer_class
 
         logger.info(f"Registered analyzer for {language_name}: {extensions}")
 

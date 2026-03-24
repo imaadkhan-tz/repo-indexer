@@ -110,7 +110,7 @@ class CodeAnalyzer:
         files = []
         language_counts = {}
 
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
 
         def scan_files():
             # Load tsconfig for include/exclude filtering of JS/TS files
@@ -137,9 +137,12 @@ class CodeAnalyzer:
                             stat = file_path.stat()
                             relative_path = str(file_path.relative_to(repo_path))
 
-                            # Calculate file hash
-                            content = file_path.read_bytes()
-                            file_hash = hashlib.sha256(content).hexdigest()
+                            # Calculate file hash with streaming to avoid OOM on large files
+                            h = hashlib.sha256()
+                            with open(file_path, "rb") as fh:
+                                while chunk := fh.read(65536):
+                                    h.update(chunk)
+                            file_hash = h.hexdigest()
 
                             files.append({
                                 "path": relative_path,
@@ -635,7 +638,7 @@ class CodeAnalyzer:
             return results
 
         # Run in executor to avoid blocking the event loop
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         results = await loop.run_in_executor(None, run_parallel_analysis)
 
         # Add all results to graph builder (back in async context)

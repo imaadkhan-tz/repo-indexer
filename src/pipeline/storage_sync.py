@@ -36,6 +36,8 @@ class Neo4jSync:
     def _get_driver(self):
         """Get or create Neo4j driver."""
         if self._driver is None:
+            if not settings.neo4j_password:
+                raise ValueError("NEO4J_PASSWORD is required but not set")
             try:
                 from neo4j import GraphDatabase
                 self._driver = GraphDatabase.driver(
@@ -164,7 +166,7 @@ class Neo4jSync:
         repo_namespace: Optional[str] = None,
     ) -> None:
         """Push a batch of nodes to Neo4j using UNWIND for better performance."""
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         task_id_str = str(task_id)
 
         def do_push():
@@ -323,7 +325,7 @@ class Neo4jSync:
     
     async def _push_edges_batch(self, edges: List[IndexingTaskEdge], task_id: UUID) -> None:
         """Push a batch of edges to Neo4j using UNWIND for better performance."""
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         task_id_str = str(task_id)
 
         def do_push():
@@ -385,7 +387,7 @@ class Neo4jSync:
         Returns:
             Number of nodes deleted
         """
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         task_id_str = str(task_id)
 
         def do_clear():
@@ -419,7 +421,7 @@ class Neo4jSync:
         Validate Neo4j graph integrity after sync.
         Returns counts of issues found.
         """
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         task_id_str = str(task_id)
 
         def do_validate():
@@ -451,7 +453,7 @@ class Neo4jSync:
 
     async def repair_dangling_edges(self, task_id: UUID) -> int:
         """Delete edges pointing to nodes outside this task. Returns count deleted."""
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         task_id_str = str(task_id)
 
         def do_repair():
@@ -474,7 +476,7 @@ class Neo4jSync:
         file_paths are relative paths matching what's stored in Neo4j.
         Uses the node_file_path index for efficient lookups.
         """
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         task_id_str = str(task_id)
 
         def do_clear():
@@ -506,7 +508,7 @@ class Neo4jSync:
         Re-tag unchanged nodes from old_task_id to new_task_id in-place.
         Nodes belonging to changed_file_paths are excluded (they'll be deleted separately).
         """
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         old_str = str(old_task_id)
         new_str = str(new_task_id)
 
@@ -708,7 +710,7 @@ class QdrantSync:
         """Push a batch of embeddings to Qdrant with optimized bulk upload."""
         from qdrant_client.models import PointStruct
 
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         collection_name = self._get_collection_name(task_id)
         task_id_str = str(task_id)
 
@@ -760,7 +762,7 @@ class QdrantSync:
                 client.upsert(
                     collection_name=collection_name,
                     points=points,
-                    wait=False  # Don't wait for indexing, improves throughput
+                    wait=True  # Wait for persistence to prevent data loss on crash
                 )
 
         await loop.run_in_executor(None, do_push)
@@ -931,7 +933,7 @@ class QdrantSync:
                     client.upsert(
                         collection_name=new_collection,
                         points=unchanged_points,
-                        wait=False,
+                        wait=True,
                     )
                     total_migrated += len(unchanged_points)
 

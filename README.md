@@ -1,3 +1,24 @@
+> **Archived — not maintained.**
+> Part of an internal AI code-intelligence platform built at Taazaa between
+> December 2025 and March 2026. The project was discontinued internally and is
+> published here with permission. The code is unchanged apart from removing
+> environment files from history.
+
+**The system:** repositories are parsed into a graph and a vector store, an MCP
+server exposes that index to agents as tools, and a LangGraph agent answers
+questions across the codebase.
+
+| Service | Role |
+|---|---|
+| [TZ-AI-Indexer-SVC](https://github.com/imaad786/TZ-AI-Indexer-SVC) | Parses repositories into Neo4j + Qdrant |
+| [TZ-AI-MCP-Server](https://github.com/imaad786/TZ-AI-MCP-Server) | Exposes the index to agents as MCP tools |
+| [TZ-AI-AGENT-SVC](https://github.com/imaad786/TZ-AI-AGENT-SVC) | LangGraph agent, domain router, chat sessions |
+| [TZ-AI-Gateway](https://github.com/imaad786/TZ-AI-Gateway) | JWT/JWKS authentication for the platform |
+
+**My part in this repo:** I built the indexing pipeline, SHA-256 diff-based incremental re-indexing, secret detection and redaction before storage, TypeScript/JavaScript and Java support, and the API/worker split that made concurrent indexing possible.
+
+---
+
 # Taazaa AI - Code Indexer Service
 
 A service to index code repositories into a graph (Neo4j) and a vector store (Qdrant), extract code symbols and relationships, and surface them for analysis and retrieval.

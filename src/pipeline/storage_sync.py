@@ -19,10 +19,11 @@ from ..utils.settings import settings
 logger = logging.getLogger(__name__)
 
 
+
 class Neo4jSync:
     """
     Syncs nodes and edges to Neo4j graph database.
-    
+
     Reads from PostgreSQL intermediate tables and pushes
     to Neo4j in batches, updating sync status as it goes.
     """
@@ -35,11 +36,18 @@ class Neo4jSync:
     def _get_driver(self):
         """Get or create Neo4j driver."""
         if self._driver is None:
+            if not settings.neo4j_password:
+                raise ValueError("NEO4J_PASSWORD is required but not set")
             try:
                 from neo4j import GraphDatabase
                 self._driver = GraphDatabase.driver(
                     settings.neo4j_uri,
-                    auth=(settings.neo4j_user, settings.neo4j_password)
+                    auth=(settings.neo4j_user, settings.neo4j_password),
+                    max_transaction_retry_time=settings.neo4j_max_transaction_retry_time,
+                    connection_acquisition_timeout=settings.neo4j_connection_acquisition_timeout,
+                    max_connection_pool_size=settings.neo4j_max_connection_pool_size,
+                    max_connection_lifetime=3600,
+                    liveness_check_timeout=60,
                 )
             except Exception as e:
                 logger.error(f"Failed to connect to Neo4j: {e}")
@@ -158,7 +166,7 @@ class Neo4jSync:
         repo_namespace: Optional[str] = None,
     ) -> None:
         """Push a batch of nodes to Neo4j using UNWIND for better performance."""
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         task_id_str = str(task_id)
 
         def do_push():
@@ -181,15 +189,14 @@ class Neo4jSync:
                         "node_type": node.node_type,
                     }
                     
-                    # Add optional properties - store full content for agent access
+                    # Add docstring for entity nodes (used by 6 MCP tools)
                     if node.docstring:
                         props["docstring"] = node.docstring
 
-                    if node.code_snippet:
+                    # CONTENT nodes keep full code_snippet (primary source for get_source_code)
+                    # Entity nodes skip code_snippet and embedding_text — not read by MCP tools
+                    if node.node_type == "CONTENT" and node.code_snippet:
                         props["code_snippet"] = node.code_snippet
-
-                    if node.embedding_text:
-                        props["embedding_text"] = node.embedding_text
 
                     if node.properties:
                         for key, value in node.properties.items():
@@ -198,38 +205,55 @@ class Neo4jSync:
                     
                     nodes_data.append(props)
                 
-                # Use UNWIND for bulk insert - much faster than individual queries
-                # Try simple UNWIND approach first (works without APOC)
+                # Use UNWIND + CREATE for bulk insert (faster than MERGE since
+                # CLEARING_OLD_DATA already removed any existing nodes for this task_id).
+                # Falls back to MERGE if CREATE hits a constraint violation (crash recovery edge case).
                 try:
-                    # Group by node type for efficient MERGE
+                    # Single UNWIND across all node types — use forEach to add type-specific labels
+                    query = """
+                        UNWIND $nodes AS nodeData
+                        CREATE (n:Node {id: nodeData.id, task_id: nodeData.task_id})
+                        SET n += nodeData
+                        WITH n, nodeData.node_type AS ntype
+                        CALL apoc.create.addLabels(n, [ntype]) YIELD node
+                        RETURN count(node) as created
+                    """
+                    try:
+                        session.run(query, nodes=nodes_data)  # type: ignore
+                    except Exception:
+                        # APOC not available — fall back to per-type grouping with CREATE
+                        nodes_by_type = {}
+                        for node_data in nodes_data:
+                            nt = node_data['node_type']
+                            if nt not in nodes_by_type:
+                                nodes_by_type[nt] = []
+                            nodes_by_type[nt].append(node_data)
+
+                        for node_type, type_nodes in nodes_by_type.items():
+                            create_query = f"""
+                                UNWIND $nodes AS nodeData
+                                CREATE (n:{node_type}:Node)
+                                SET n += nodeData
+                            """
+                            session.run(create_query, nodes=type_nodes)  # type: ignore
+
+                except Exception as e:
+                    # CREATE failed (e.g. constraint violation from crash recovery) — fall back to MERGE
+                    logger.warning(f"Bulk CREATE failed, falling back to MERGE: {e}")
                     nodes_by_type = {}
                     for node_data in nodes_data:
-                        node_type = node_data['node_type']
-                        if node_type not in nodes_by_type:
-                            nodes_by_type[node_type] = []
-                        nodes_by_type[node_type].append(node_data)
-                    
-                    # Process each node type separately
+                        nt = node_data['node_type']
+                        if nt not in nodes_by_type:
+                            nodes_by_type[nt] = []
+                        nodes_by_type[nt].append(node_data)
+
                     for node_type, type_nodes in nodes_by_type.items():
-                        query = f"""
+                        merge_query = f"""
                             UNWIND $nodes AS nodeData
                             MERGE (n:{node_type} {{id: nodeData.id, task_id: nodeData.task_id}})
                             SET n += nodeData, n:Node
-                            RETURN count(n) as created
                         """
-                        session.run(query, nodes=type_nodes)  # type: ignore
-
-                except Exception as e:
-                    logger.warning(f"Bulk UNWIND failed, using individual inserts: {e}")
-                    # Fallback to individual inserts if UNWIND fails
-                    for node_data in nodes_data:
-                        node_type = node_data.pop('node_type')
-                        fallback_query = f"""
-                            MERGE (n:{node_type} {{id: $id, task_id: $task_id}})
-                            SET n += $props, n:Node
-                            RETURN n
-                        """
-                        session.run(fallback_query, id=node_data['id'], task_id=task_id_str, props=node_data)  # type: ignore
+                        session.run(merge_query, nodes=type_nodes)  # type: ignore
         
         await loop.run_in_executor(None, do_push)
     
@@ -301,7 +325,7 @@ class Neo4jSync:
     
     async def _push_edges_batch(self, edges: List[IndexingTaskEdge], task_id: UUID) -> None:
         """Push a batch of edges to Neo4j using UNWIND for better performance."""
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         task_id_str = str(task_id)
 
         def do_push():
@@ -321,10 +345,18 @@ class Neo4jSync:
                         "props": edge.properties or {}
                     })
 
-                # Create edges in bulk per type — scoped to current task's nodes
-                # Use :Node label so Neo4j can leverage the task_id index
+                # Create edges in bulk per type — scoped to current task's nodes.
+                # Use CREATE instead of MERGE (faster — CLEARING_OLD_DATA already wiped stale data).
+                # Falls back to MERGE on constraint violation (crash recovery edge case).
                 for edge_type, edge_list in edges_by_type.items():
-                    query = f"""
+                    create_query = f"""
+                        UNWIND $edges AS edgeData
+                        MATCH (a:Node {{id: edgeData.source_id, task_id: $task_id}})
+                        MATCH (b:Node {{id: edgeData.target_id, task_id: $task_id}})
+                        CREATE (a)-[r:{edge_type}]->(b)
+                        SET r += edgeData.props
+                    """
+                    merge_query = f"""
                         UNWIND $edges AS edgeData
                         MATCH (a:Node {{id: edgeData.source_id, task_id: $task_id}})
                         MATCH (b:Node {{id: edgeData.target_id, task_id: $task_id}})
@@ -332,11 +364,14 @@ class Neo4jSync:
                         SET r += edgeData.props
                     """
 
-                    # Process in chunks of 1000 to avoid memory issues
                     chunk_size = 1000
                     for i in range(0, len(edge_list), chunk_size):
                         chunk = edge_list[i:i + chunk_size]
-                        session.run(query, edges=chunk, task_id=task_id_str)  # type: ignore
+                        try:
+                            session.run(create_query, edges=chunk, task_id=task_id_str)  # type: ignore
+                        except Exception:
+                            logger.warning(f"CREATE failed for {edge_type} edges, falling back to MERGE")
+                            session.run(merge_query, edges=chunk, task_id=task_id_str)  # type: ignore
 
         await loop.run_in_executor(None, do_push)
     
@@ -352,7 +387,7 @@ class Neo4jSync:
         Returns:
             Number of nodes deleted
         """
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         task_id_str = str(task_id)
 
         def do_clear():
@@ -386,7 +421,7 @@ class Neo4jSync:
         Validate Neo4j graph integrity after sync.
         Returns counts of issues found.
         """
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         task_id_str = str(task_id)
 
         def do_validate():
@@ -418,7 +453,7 @@ class Neo4jSync:
 
     async def repair_dangling_edges(self, task_id: UUID) -> int:
         """Delete edges pointing to nodes outside this task. Returns count deleted."""
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         task_id_str = str(task_id)
 
         def do_repair():
@@ -441,7 +476,7 @@ class Neo4jSync:
         file_paths are relative paths matching what's stored in Neo4j.
         Uses the node_file_path index for efficient lookups.
         """
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         task_id_str = str(task_id)
 
         def do_clear():
@@ -473,7 +508,7 @@ class Neo4jSync:
         Re-tag unchanged nodes from old_task_id to new_task_id in-place.
         Nodes belonging to changed_file_paths are excluded (they'll be deleted separately).
         """
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         old_str = str(old_task_id)
         new_str = str(new_task_id)
 
@@ -481,6 +516,18 @@ class Neo4jSync:
             driver = self._get_driver()
 
             with driver.session(database=settings.neo4j_database) as session:
+                # Always exclude REPOSITORY nodes from re-tag — each task creates
+                # its own REPOSITORY node (id includes task_id in hash), so re-tagging
+                # the old one would create duplicates. Delete old REPOSITORY nodes instead.
+                session.run(
+                    """
+                    MATCH (n:Node {task_id: $old_task_id})
+                    WHERE n.node_type = "REPOSITORY"
+                    DETACH DELETE n
+                    """,
+                    {"old_task_id": old_str}
+                )
+
                 if changed_file_paths:
                     result = session.run(
                         """
@@ -663,7 +710,7 @@ class QdrantSync:
         """Push a batch of embeddings to Qdrant with optimized bulk upload."""
         from qdrant_client.models import PointStruct
 
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         collection_name = self._get_collection_name(task_id)
         task_id_str = str(task_id)
 
@@ -693,15 +740,15 @@ class QdrantSync:
                     "repo_namespace": repo_namespace or "",  # Metadata for reference
                 }
 
-                # Add full content for agent access (no truncation)
+                # Truncated previews — MCP tools only display these lengths
                 if node.embedding_text:
-                    metadata["text"] = node.embedding_text
+                    metadata["text"] = node.embedding_text[:500]
 
                 if node.code_snippet:
-                    metadata["code_snippet"] = node.code_snippet
+                    metadata["code_snippet"] = node.code_snippet[:500]
 
                 if node.docstring:
-                    metadata["docstring"] = node.docstring
+                    metadata["docstring"] = node.docstring[:200]
 
                 point = PointStruct(
                     id=node_uuid,  # Use UUID instead of string
@@ -715,7 +762,7 @@ class QdrantSync:
                 client.upsert(
                     collection_name=collection_name,
                     points=points,
-                    wait=False  # Don't wait for indexing, improves throughput
+                    wait=True  # Wait for persistence to prevent data loss on crash
                 )
 
         await loop.run_in_executor(None, do_push)
@@ -886,7 +933,7 @@ class QdrantSync:
                     client.upsert(
                         collection_name=new_collection,
                         points=unchanged_points,
-                        wait=False,
+                        wait=True,
                     )
                     total_migrated += len(unchanged_points)
 
@@ -910,4 +957,8 @@ class QdrantSync:
     def close(self):
         """Close the Qdrant client."""
         if self._client:
+            try:
+                self._client.close()
+            except Exception:
+                pass
             self._client = None

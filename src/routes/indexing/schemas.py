@@ -163,7 +163,6 @@ class IndexingTaskDetailResponse(IndexingTaskResponse):
     """Detailed response including error details."""
     
     error_details: Optional[Dict[str, Any]]
-    clone_path: Optional[str]
     worker_id: Optional[str]
     
     class Config:

@@ -242,14 +242,16 @@ class CsharpASTVisitor(BaseASTVisitor):
             )
             
             self.scope_stack.append(namespace)
+            previous_namespace = self.imports.current_namespace
             self.imports.current_namespace = namespace
-            
+
         body = node.child_by_field_name('body')
         if body:
             self.visit_children(body)
-            
+
         if name_node:
             self.scope_stack.pop()
+            self.imports.current_namespace = previous_namespace
 
     def visit_class_declaration(self, node: Any):
         """Handle class declarations."""

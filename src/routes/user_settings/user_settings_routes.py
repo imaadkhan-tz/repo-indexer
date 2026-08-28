@@ -68,7 +68,7 @@ async def get_user_settings(
 
     except Exception as e:
         logger.exception(f"Error getting user settings for {user_id}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to get user settings: {str(e)}")
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")
 
 
 @router.put(
@@ -119,7 +119,7 @@ async def update_user_settings(
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         logger.exception(f"Error updating user settings for {user_id}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to update user settings: {str(e)}")
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")
 
 
 @router.delete(
@@ -145,4 +145,4 @@ async def clear_global_token(
 
     except Exception as e:
         logger.exception(f"Error clearing token for user {user_id}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to clear token: {str(e)}")
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")

@@ -29,8 +29,11 @@ class Settings(BaseSettings):
     # Neo4j Configuration
     neo4j_uri: str = Field(alias="NEO4J_URI", default="bolt://localhost:7687")
     neo4j_user: str = Field(alias="NEO4J_USER", default="neo4j")
-    neo4j_password: str = Field(alias="NEO4J_PASSWORD", default="password")
+    neo4j_password: Optional[str] = Field(alias="NEO4J_PASSWORD", default=None)
     neo4j_database: str = Field(alias="NEO4J_DATABASE", default="neo4j")
+    neo4j_max_transaction_retry_time: int = Field(alias="NEO4J_MAX_TRANSACTION_RETRY_TIME", default=30, ge=5, le=120)
+    neo4j_connection_acquisition_timeout: int = Field(alias="NEO4J_CONNECTION_ACQUISITION_TIMEOUT", default=30, ge=5, le=120)
+    neo4j_max_connection_pool_size: int = Field(alias="NEO4J_MAX_CONNECTION_POOL_SIZE", default=50, ge=10, le=200)
 
     # Qdrant Configuration
     qdrant_host: str = Field(alias="QDRANT_HOST", default="localhost")
@@ -44,6 +47,11 @@ class Settings(BaseSettings):
     # Worker Configuration
     worker_poll_interval_seconds: int = Field(alias="WORKER_POLL_INTERVAL_SECONDS", default=5, ge=1)
     worker_enabled: bool = Field(alias="WORKER_ENABLED", default=True)
+    worker_health_port: int = Field(alias="WORKER_HEALTH_PORT", default=8082, ge=1024, le=65535)
+    max_concurrent_tasks: int = Field(alias="MAX_CONCURRENT_TASKS", default=1, ge=1, le=16)
+
+    # Service loading (API containers don't need embedder/Neo4j/Qdrant)
+    load_services: bool = Field(alias="LOAD_SERVICES", default=True)
 
     # Agent Service Integration
     agent_service_url: str = Field(alias="AGENT_SERVICE_URL", default="http://localhost:8080")
@@ -54,7 +62,22 @@ class Settings(BaseSettings):
     thread_pool_max_workers: int = Field(alias="THREAD_POOL_MAX_WORKERS", default=8, ge=1, le=32)
     db_batch_size: int = Field(alias="DB_BATCH_SIZE", default=1000, ge=100, le=10000)
     neo4j_batch_size: int = Field(alias="NEO4J_BATCH_SIZE", default=1000, ge=100, le=10000)
-    qdrant_batch_size: int = Field(alias="QDRANT_BATCH_SIZE", default=100, ge=10, le=1000)
+    qdrant_batch_size: int = Field(alias="QDRANT_BATCH_SIZE", default=500, ge=10, le=5000)
+
+    # Database Pool Configuration
+    db_pool_size: int = Field(alias="DB_POOL_SIZE", default=10, ge=5, le=50)
+    db_max_overflow: int = Field(alias="DB_MAX_OVERFLOW", default=20, ge=0, le=100)
+
+    # Backpressure & Rate Limiting
+    max_queue_depth: int = Field(alias="MAX_QUEUE_DEPTH", default=100, ge=10, le=1000)
+    max_pending_tasks_per_user: int = Field(alias="MAX_PENDING_TASKS_PER_USER", default=10, ge=1, le=100)
+
+    # Pipeline step timeouts (seconds)
+    step_timeout_cloning: int = Field(alias="STEP_TIMEOUT_CLONING", default=300, ge=60, le=1800)
+    step_timeout_parsing: int = Field(alias="STEP_TIMEOUT_PARSING", default=1800, ge=300, le=7200)
+    step_timeout_sync_neo4j: int = Field(alias="STEP_TIMEOUT_SYNC_NEO4J", default=3600, ge=60, le=3600)
+    step_timeout_sync_qdrant: int = Field(alias="STEP_TIMEOUT_SYNC_QDRANT", default=3600, ge=60, le=3600)
+    step_timeout_default: int = Field(alias="STEP_TIMEOUT_DEFAULT", default=300, ge=60, le=3600)
 
     # Git Clone Configuration
     git_clone_temp_dir: str = Field(alias="GIT_CLONE_TEMP_DIR", default="/tmp/indexer_repos")
@@ -174,7 +197,7 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(
         env_file=EnvUtils.get_env_file_path(),
-        extra="allow"
+        extra="ignore"
     )
 
 

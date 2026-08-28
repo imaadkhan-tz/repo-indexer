@@ -143,7 +143,7 @@ async def list_repositories(
 
     except Exception as e:
         logger.exception(f"Error listing repositories for user {user_id}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to list repositories: {str(e)}")
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")
 
 
 @router.post(
@@ -187,7 +187,7 @@ async def create_repository(
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         logger.exception(f"Error creating repository: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to create repository: {str(e)}")
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")
 
 
 @router.get(
@@ -261,7 +261,7 @@ async def get_repository(
         raise
     except Exception as e:
         logger.exception(f"Error getting repository {repository_id}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to get repository: {str(e)}")
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")
 
 
 @router.put(
@@ -305,7 +305,7 @@ async def update_repository(
         raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
         logger.exception(f"Error updating repository {repository_id}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to update repository: {str(e)}")
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")
 
 
 @router.delete(
@@ -340,7 +340,7 @@ async def delete_repository(
         raise
     except Exception as e:
         logger.exception(f"Error deleting repository {repository_id}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to delete repository: {str(e)}")
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")
 
 
 @router.get(
@@ -395,7 +395,7 @@ async def fetch_branches(
         raise
     except Exception as e:
         logger.exception(f"Error fetching branches for repository {repository_id}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to fetch branches: {str(e)}")
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")
 
 
 @router.post(
@@ -461,7 +461,7 @@ async def create_task_for_repository(
         raise
     except Exception as e:
         logger.exception(f"Error creating task for repository {repository_id}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to create task: {str(e)}")
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")
 
 
 @router.get(
@@ -523,7 +523,7 @@ async def list_tasks_for_repository(
         raise
     except Exception as e:
         logger.exception(f"Error listing tasks for repository {repository_id}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to list tasks: {str(e)}")
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")
 
 
 @router.get(
@@ -577,7 +577,7 @@ async def get_task_for_repository(
         raise
     except Exception as e:
         logger.exception(f"Error getting task {task_id} for repository {repository_id}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to get task: {str(e)}")
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")
 
 
 @router.delete(
@@ -636,4 +636,4 @@ async def delete_task_for_repository(
         raise
     except Exception as e:
         logger.exception(f"Error deleting task {task_id} for repository {repository_id}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to delete task: {str(e)}")
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")

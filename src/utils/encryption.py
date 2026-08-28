@@ -1,7 +1,6 @@
 """
 Token encryption utilities for securing GitHub tokens at rest.
 """
-import base64
 import logging
 from typing import Optional
 
@@ -31,16 +30,13 @@ class TokenEncryption:
         Args:
             encryption_key: Base64-encoded Fernet key. If None, encryption is disabled.
         """
-        if encryption_key:
-            try:
-                self._fernet = Fernet(encryption_key.encode())
-                logger.info("Token encryption initialized successfully")
-            except Exception as e:
-                logger.warning(f"Failed to initialize encryption: {e}. Tokens will not be encrypted.")
-                self._fernet = None
-        else:
-            logger.warning("No encryption key provided. Tokens will not be encrypted.")
-            self._fernet = None
+        if not encryption_key:
+            raise ValueError("TOKEN_ENCRYPTION_KEY is required — refusing to start without encryption")
+        try:
+            self._fernet = Fernet(encryption_key.encode())
+            logger.info("Token encryption initialized successfully")
+        except Exception as e:
+            raise ValueError(f"Invalid TOKEN_ENCRYPTION_KEY: {e}")
     
     @property
     def is_enabled(self) -> bool:
@@ -61,12 +57,11 @@ class TokenEncryption:
             return plaintext
             
         if not self._fernet:
-            logger.warning("Encryption not initialized, storing token in plaintext")
-            return plaintext
+            raise RuntimeError("Cannot encrypt: TOKEN_ENCRYPTION_KEY not initialized")
         
         try:
             encrypted = self._fernet.encrypt(plaintext.encode())
-            return base64.urlsafe_b64encode(encrypted).decode()
+            return encrypted.decode()  # Fernet output is already base64
         except Exception as e:
             logger.error(f"Encryption failed: {e}")
             raise ValueError("Failed to encrypt token")
@@ -85,12 +80,10 @@ class TokenEncryption:
             return ciphertext
             
         if not self._fernet:
-            # Assume it was stored in plaintext
-            return ciphertext
+            raise RuntimeError("Cannot decrypt: TOKEN_ENCRYPTION_KEY not initialized")
         
         try:
-            encrypted = base64.urlsafe_b64decode(ciphertext.encode())
-            decrypted = self._fernet.decrypt(encrypted)
+            decrypted = self._fernet.decrypt(ciphertext.encode())
             return decrypted.decode()
         except InvalidToken:
             # Might be stored in plaintext before encryption was enabled

@@ -34,7 +34,7 @@ class NodeInfo(BaseModel):
             "language": self.language,
             "span": self.span.to_dict() if self.span else None,
             "hash": self.hash or "",
-            **self.metadata,
+            **{k: v for k, v in self.metadata.items() if k not in {"id", "kind", "qname", "name", "file", "language", "span", "hash"}},
         }
         if self.repo_namespace:
             result["repo_namespace"] = self.repo_namespace

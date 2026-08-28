@@ -1,6 +1,6 @@
 [project]
 name = "taazaa-ai-indexer-svc"
-version = "0.2.1"
+version = "0.3.0"
 description = "Code Repository Indexing Service for Taazaa AI Platform"
 readme = "README.md"
 requires-python = ">=3.12"

@@ -7,6 +7,7 @@ from typing import List, Optional, Tuple, Dict, Any
 from uuid import UUID
 
 from sqlmodel import select, and_, func, desc
+from sqlalchemy.exc import IntegrityError
 
 from ..db.context import DbContext
 from ..entities import (
@@ -45,6 +46,27 @@ class IndexingTaskService:
     Handles task creation, status updates, querying, and
     coordination with the background worker.
     """
+
+    async def count_pending_tasks(self) -> int:
+        """Count the number of pending (not yet picked up) tasks globally."""
+        async with DbContext.get_session_async() as session:
+            query = select(func.count()).select_from(IndexingTask).where(
+                IndexingTask.status == IndexingTaskStatus.PENDING.value,
+                IndexingTask.is_deleted == False,
+            )
+            result = await session.exec(query)
+            return result.one()
+
+    async def count_pending_tasks_for_user(self, user_id: str) -> int:
+        """Count pending tasks for a specific user."""
+        async with DbContext.get_session_async() as session:
+            query = select(func.count()).select_from(IndexingTask).where(
+                IndexingTask.user_id == user_id,
+                IndexingTask.status == IndexingTaskStatus.PENDING.value,
+                IndexingTask.is_deleted == False,
+            )
+            result = await session.exec(query)
+            return result.one()
 
     async def has_active_task(
         self,
@@ -158,7 +180,24 @@ class IndexingTaskService:
                     f"Auto-resolved repository_id={repository_id} from repo_url={repo_url}"
                 )
 
-        # Check for active task FIRST
+        # Check global queue depth (backpressure)
+        pending_count = await self.count_pending_tasks()
+        if pending_count >= settings.max_queue_depth:
+            raise ValueError(
+                f"Too many pending tasks ({pending_count}). "
+                f"Please try again later when the queue has drained."
+            )
+
+        # Check per-user pending limit
+        user_pending = await self.count_pending_tasks_for_user(user_id)
+        if user_pending >= settings.max_pending_tasks_per_user:
+            raise ValueError(
+                f"You have {user_pending} pending tasks. "
+                f"Maximum allowed: {settings.max_pending_tasks_per_user}. "
+                f"Wait for some to complete before submitting new ones."
+            )
+
+        # Check for active task
         active = await self.has_active_task(
             user_id=user_id,
             repo_url=repo_url,
@@ -223,7 +262,16 @@ class IndexingTaskService:
             )
 
             session.add(task)
-            await session.commit()
+            try:
+                await session.commit()
+            except IntegrityError as e:
+                await session.rollback()
+                if "idx_one_active_task_per_repo" in str(e):
+                    raise ValueError(
+                        "An indexing task is already active for this repository/branch. "
+                        "Please wait for it to complete before requesting a new index."
+                    )
+                raise
             await session.refresh(task)
 
             log_msg = f"Created indexing task {task.id} for user {user_id}: {repo_url}"
@@ -290,8 +338,9 @@ class IndexingTaskService:
                 count_query = count_query.where(IndexingTask.status == status)
 
             if repo_name:
-                query = query.where(IndexingTask.repo_name.ilike(f"%{repo_name}%"))
-                count_query = count_query.where(IndexingTask.repo_name.ilike(f"%{repo_name}%"))
+                safe_name = repo_name.replace("%", "\\%").replace("_", "\\_")
+                query = query.where(IndexingTask.repo_name.ilike(f"%{safe_name}%"))
+                count_query = count_query.where(IndexingTask.repo_name.ilike(f"%{safe_name}%"))
 
             if repository_id:
                 query = query.where(IndexingTask.repository_id == repository_id)
@@ -391,14 +440,15 @@ class IndexingTaskService:
             Locked task or None if no pending tasks
         """
         async with DbContext.get_session_async() as session:
-            # Find oldest pending task that is not locked
+            # Find oldest pending task that is not locked.
+            # FOR UPDATE SKIP LOCKED ensures safe concurrent pickup by multiple workers.
             query = select(IndexingTask).where(
                 and_(
                     IndexingTask.status == IndexingTaskStatus.PENDING.value,
                     IndexingTask.is_deleted == False,
                     IndexingTask.worker_id == None
                 )
-            ).order_by(IndexingTask.created_on).limit(1)
+            ).order_by(IndexingTask.created_on).limit(1).with_for_update(skip_locked=True)
             
             result = await session.exec(query)
             task = result.one_or_none()
@@ -434,6 +484,110 @@ class IndexingTaskService:
                 task.locked_at = None
                 session.add(task)
                 await session.commit()
+
+    async def cleanup_stale_locks(self, stale_threshold_minutes: int = 30) -> int:
+        """
+        Release tasks that have been locked for longer than the threshold.
+
+        These are likely orphaned — the worker that locked them crashed or
+        was killed before completing.
+
+        Returns:
+            Number of tasks unlocked
+        """
+        from datetime import timedelta
+
+        threshold = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=stale_threshold_minutes)
+
+        async with DbContext.get_session_async() as session:
+            query = select(IndexingTask).where(
+                and_(
+                    IndexingTask.worker_id != None,
+                    IndexingTask.locked_at < threshold,
+                    IndexingTask.status.not_in([
+                        IndexingTaskStatus.COMPLETED.value,
+                        IndexingTaskStatus.FAILED.value,
+                        IndexingTaskStatus.CANCELLED.value,
+                    ]),
+                    IndexingTask.is_deleted == False,
+                )
+            )
+
+            result = await session.exec(query)
+            stale_tasks = list(result.all())
+
+            if not stale_tasks:
+                return 0
+
+            for task in stale_tasks:
+                logger.warning(
+                    f"Releasing stale lock on task {task.id} "
+                    f"(worker={task.worker_id}, locked_at={task.locked_at}, status={task.status})"
+                )
+                task.worker_id = None
+                task.locked_at = None
+                task.status = IndexingTaskStatus.PENDING.value
+                session.add(task)
+
+            await session.commit()
+            return len(stale_tasks)
+
+    async def recover_orphaned_tasks(self, stale_threshold_minutes: int = 10) -> int:
+        """
+        Recover tasks stuck in a processing state with no worker assigned.
+
+        This handles the case where a container crashes/restarts mid-pipeline:
+        the finally block in _process_task clears worker_id/locked_at, but the
+        status remains in a non-terminal processing state (e.g. PARSING, CLONING).
+        Since get_next_pending_task only picks up PENDING tasks, these become zombies.
+
+        Condition: non-terminal status + no worker_id + modified_on older than threshold.
+        The time guard prevents false positives during normal task pickup.
+
+        Returns:
+            Number of tasks recovered
+        """
+        from datetime import timedelta
+
+        terminal_statuses = [
+            IndexingTaskStatus.COMPLETED.value,
+            IndexingTaskStatus.FAILED.value,
+            IndexingTaskStatus.CANCELLED.value,
+            IndexingTaskStatus.PENDING.value,
+        ]
+
+        threshold = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=stale_threshold_minutes)
+
+        async with DbContext.get_session_async() as session:
+            query = select(IndexingTask).where(
+                and_(
+                    IndexingTask.worker_id == None,
+                    IndexingTask.status.not_in(terminal_statuses),
+                    IndexingTask.is_deleted == False,
+                    IndexingTask.modified_on < threshold,
+                )
+            )
+
+            result = await session.exec(query)
+            orphaned_tasks = list(result.all())
+
+            if not orphaned_tasks:
+                return 0
+
+            for task in orphaned_tasks:
+                logger.warning(
+                    f"Recovering orphaned task {task.id} "
+                    f"(status={task.status}, modified_on={task.modified_on}, repo={task.repo_name})"
+                )
+                task.status = IndexingTaskStatus.PENDING.value
+                task.current_step = None
+                task.progress_percent = 0
+                task.started_at = None
+                task.processed_files = 0
+                session.add(task)
+
+            await session.commit()
+            return len(orphaned_tasks)
 
     async def retry_task(
         self,

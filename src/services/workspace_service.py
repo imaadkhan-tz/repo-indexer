@@ -150,7 +150,8 @@ class WorkspaceService:
             ]
 
             if search:
-                search_pattern = f"%{search}%"
+                safe_search = search.replace("%", "\\%").replace("_", "\\_")
+                search_pattern = f"%{safe_search}%"
                 from sqlmodel import or_
                 conditions.append(
                     or_(

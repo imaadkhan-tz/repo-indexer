@@ -43,7 +43,6 @@ from .code_analyzer import CodeAnalyzer
 from .storage_sync import Neo4jSync, QdrantSync
 from ..graph import GraphBuilder
 from ..embedding.embedder import EMBEDDINGS_AVAILABLE
-from ..core.service_registry import ServiceRegistry
 from ..core.models.enums import EdgeType
 
 # Import embedder for vector generation
@@ -77,7 +76,8 @@ class IndexingPipeline:
         self.task_id = task_id
         self.git_ops = GitOperations()
         
-        # Get shared service instances from registry
+        # Get shared service instances from registry (lazy import to avoid circular dependency)
+        from ..core.service_registry import ServiceRegistry
         embedder = ServiceRegistry.get_embedder()
         self.code_analyzer = CodeAnalyzer(embedder=embedder)
         self.neo4j_sync = ServiceRegistry.get_neo4j_sync()
@@ -102,6 +102,8 @@ class IndexingPipeline:
             logger.info(f"Starting pipeline for task {self.task_id} from step: {resume_step}")
             
             # Execute steps in order
+            # SYNC_NEO4J and SYNC_QDRANT are combined into _step_sync_all (parallel).
+            # Status uses SYNC_NEO4J for crash recovery — both syncs re-run on resume.
             steps = [
                 (IndexingTaskStatus.CLONING, self._step_clone, 10),
                 (IndexingTaskStatus.FILE_DISCOVERY, self._step_discover_files, 20),
@@ -109,8 +111,7 @@ class IndexingPipeline:
                 (IndexingTaskStatus.CROSS_REFERENCE, self._step_resolve_references, 70),
                 (IndexingTaskStatus.ISSUE_DETECTION, self._step_detect_issues, 75),
                 (IndexingTaskStatus.CLEARING_OLD_DATA, self._step_clear_old_data, 78),
-                (IndexingTaskStatus.SYNC_NEO4J, self._step_sync_neo4j, 85),
-                (IndexingTaskStatus.SYNC_QDRANT, self._step_sync_qdrant, 95),
+                (IndexingTaskStatus.SYNC_NEO4J, self._step_sync_all, 95),
                 (IndexingTaskStatus.CLEANUP, self._step_cleanup, 100),
             ]
             
@@ -128,23 +129,37 @@ class IndexingPipeline:
                 if task.status == IndexingTaskStatus.CANCELLED.value:
                     logger.info(f"Task {self.task_id} was cancelled")
                     return False
-                
+
                 # Update status
                 await indexing_task_service.update_task_status(
                     self.task_id,
                     status,
                     current_step=status.value,
-                    progress_percent=progress - 10,  # Start of step
+                    progress_percent=max(0, progress - 10),  # Start of step
                 )
-                
-                # Execute step
+
+                # Execute step with timing and timeout
+                step_start = time.monotonic()
+                timeout = self._get_step_timeout(status)
                 try:
-                    await step_fn()
+                    await asyncio.wait_for(step_fn(), timeout=timeout)
+                except asyncio.TimeoutError:
+                    step_elapsed = round(time.monotonic() - step_start, 2)
+                    logger.error(f"Step {status.value} timed out after {step_elapsed}s (limit: {timeout}s)")
+                    await self._handle_step_error(
+                        status,
+                        RuntimeError(f"Step {status.value} timed out after {step_elapsed}s")
+                    )
+                    return False
                 except Exception as e:
-                    logger.exception(f"Step {status.value} failed: {e}")
+                    step_elapsed = round(time.monotonic() - step_start, 2)
+                    logger.exception(f"Step {status.value} failed after {step_elapsed}s: {e}")
                     await self._handle_step_error(status, e)
                     return False
-                
+
+                step_elapsed = round(time.monotonic() - step_start, 2)
+                logger.info(f"Step {status.value} completed in {step_elapsed}s")
+
                 # Update progress
                 await indexing_task_service.update_task_status(
                     self.task_id,
@@ -176,18 +191,30 @@ class IndexingPipeline:
             logger.exception(f"Pipeline failed for task {self.task_id}: {e}")
             await self._handle_step_error(IndexingTaskStatus.FAILED, e)
             return False
+        finally:
+            # Always clean up clone directory if it exists (handles early failures
+            # before the CLEANUP step runs)
+            await self._ensure_clone_cleaned_up()
     
     def _get_resume_step(self, task: IndexingTask) -> str:
         """Determine which step to resume from."""
         # If pending, start from beginning
         if task.status == IndexingTaskStatus.PENDING.value:
             return IndexingTaskStatus.CLONING.value
-        
+
         # If failed, resume from error step
         if task.status == IndexingTaskStatus.FAILED.value:
-            return task.error_step or IndexingTaskStatus.CLONING.value
-        
+            resume = task.error_step or IndexingTaskStatus.CLONING.value
+            # SYNC_QDRANT was merged into SYNC_NEO4J (_step_sync_all).
+            # Tasks that failed at SYNC_QDRANT should resume from SYNC_NEO4J
+            # which re-runs both syncs (both are idempotent).
+            if resume == IndexingTaskStatus.SYNC_QDRANT.value:
+                resume = IndexingTaskStatus.SYNC_NEO4J.value
+            return resume
+
         # Otherwise, resume from current step
+        if task.status == IndexingTaskStatus.SYNC_QDRANT.value:
+            return IndexingTaskStatus.SYNC_NEO4J.value
         return task.status
     
     async def _handle_step_error(self, status: IndexingTaskStatus, error: Exception) -> None:
@@ -205,6 +232,16 @@ class IndexingPipeline:
             error_step=status.value,
             error_details=error_details,
         )
+
+    def _get_step_timeout(self, status: IndexingTaskStatus) -> int:
+        """Get timeout for a pipeline step."""
+        timeout_map = {
+            IndexingTaskStatus.CLONING: settings.step_timeout_cloning,
+            IndexingTaskStatus.PARSING: settings.step_timeout_parsing,
+            IndexingTaskStatus.SYNC_NEO4J: settings.step_timeout_sync_neo4j,
+            IndexingTaskStatus.SYNC_QDRANT: settings.step_timeout_sync_qdrant,
+        }
+        return timeout_map.get(status, settings.step_timeout_default)
 
     async def _clear_existing_task_files(self) -> None:
         """Remove previously detected files for this task before rediscovery."""
@@ -407,8 +444,8 @@ class IndexingPipeline:
                         dependencies.append(
                             IndexingTaskFileDependency(
                                 task_id=self.task_id,
-                                source_file_path=src_file,
-                                target_file_path=dst_file,
+                                source_file_path=src_file[:2000],
+                                target_file_path=dst_file[:2000],
                             )
                         )
 
@@ -562,7 +599,7 @@ class IndexingPipeline:
             file_records.append(
                 IndexingTaskFile(
                     task_id=self.task_id,
-                    file_path=path,
+                    file_path=path[:2000],
                     language=file_info["language"],
                     file_size=file_info.get("size"),
                     file_hash=current_hash,
@@ -578,7 +615,7 @@ class IndexingPipeline:
                     file_records.append(
                         IndexingTaskFile(
                             task_id=self.task_id,
-                            file_path=prev_path,
+                            file_path=prev_path[:2000],
                             file_hash=prev_hash,
                             status=FileProcessingStatus.SKIPPED.value,
                             change_status=FileChangeStatus.DELETED.value,
@@ -1095,7 +1132,9 @@ class IndexingPipeline:
                     new_file_path = reverse_rename.get(prev_node.file_path, prev_node.file_path)
                     previous_node_ids.add(prev_node.node_id)
 
-                    # For renamed files, nodes need re-pushing with updated file_path
+                    # For renamed files, nodes need re-pushing with updated file_path.
+                    # For truly unchanged files, nodes will be re-tagged in-place
+                    # in Neo4j/Qdrant (Phase 3 optimization), so mark as already synced.
                     is_renamed = new_file_path != prev_node.file_path
                     new_node = IndexingTaskNode(
                         task_id=self.task_id,
@@ -1112,8 +1151,8 @@ class IndexingPipeline:
                         embedding_text=prev_node.embedding_text,
                         embedding_vector=prev_node.embedding_vector,
                         properties=prev_node.properties,
-                        pushed_to_neo4j=False,
-                        pushed_to_qdrant=False,
+                        pushed_to_neo4j=not is_renamed,
+                        pushed_to_qdrant=not is_renamed,
                     )
                     node_batch.append(new_node)
 
@@ -1262,14 +1301,17 @@ class IndexingPipeline:
         async with DbContext.get_session_async() as session:
             # Add nodes
             for node_data in nodes:
+                raw_name = node_data["name"]
+                raw_qname = node_data.get("qualified_name")
+                raw_fpath = node_data.get("file_path")
                 node = IndexingTaskNode(
                     task_id=self.task_id,
                     file_id=file_id,
-                    node_id=node_data["id"],
+                    node_id=node_data["id"][:500],
                     node_type=node_data["type"],
-                    name=node_data["name"],
-                    qualified_name=node_data.get("qualified_name"),
-                    file_path=node_data.get("file_path"),
+                    name=raw_name[:500] if raw_name else raw_name,
+                    qualified_name=raw_qname[:1000] if raw_qname else raw_qname,
+                    file_path=raw_fpath[:2000] if raw_fpath else raw_fpath,
                     start_line=node_data.get("start_line"),
                     end_line=node_data.get("end_line"),
                     code_snippet=node_data.get("code_snippet"),
@@ -1294,15 +1336,18 @@ class IndexingPipeline:
             
             # Add issues
             for issue_data in issues:
+                raw_message = issue_data["message"]
+                raw_file_path = issue_data.get("file_path")
+                raw_snippet = issue_data.get("code_snippet")
                 issue = IndexingTaskIssue(
                     task_id=self.task_id,
                     file_id=file_id,
-                    issue_type=issue_data["type"],
+                    issue_type=issue_data["type"][:100],
                     severity=issue_data.get("severity", IssueSeverity.LOW.value),
-                    message=issue_data["message"],
-                    file_path=issue_data.get("file_path"),
+                    message=raw_message[:2000] if raw_message else raw_message,
+                    file_path=raw_file_path[:2000] if raw_file_path else raw_file_path,
                     line_number=issue_data.get("line_number"),
-                    code_snippet=issue_data.get("code_snippet", "")[:5000] if issue_data.get("code_snippet") else None,
+                    code_snippet=raw_snippet[:5000] if raw_snippet else raw_snippet,
                 )
                 session.add(issue)
             
@@ -1368,7 +1413,7 @@ class IndexingPipeline:
                 node_type=node_info.kind.value,
                 name=node_info.name[:500] if node_info.name else node_info.name,
                 qualified_name=node_info.qname[:1000] if node_info.qname else node_info.qname,
-                file_path=node_info.file,
+                file_path=node_info.file[:2000] if node_info.file else node_info.file,
                 start_line=node_info.span.start_line if node_info.span else None,
                 end_line=node_info.span.end_line if node_info.span else None,
                 code_snippet=code_snippet,
@@ -1390,11 +1435,11 @@ class IndexingPipeline:
                 node_type="CONTENT",
                 name=f"content_{content.owner_qname}"[:500],
                 qualified_name=f"{content.owner_qname}.__content__"[:1000],
-                file_path=content.file,
+                file_path=content.file[:2000] if content.file else None,
                 start_line=None,
                 end_line=None,
-                code_snippet=content.code,  # Full code, no truncation
-                docstring=content.docstring,  # Full docstring, no truncation
+                code_snippet=content.code[:20000] if content.code else None,
+                docstring=content.docstring[:10000] if content.docstring else None,
                 language=content.language,
                 properties={
                     "owner_id": content.owner_id,
@@ -1402,7 +1447,7 @@ class IndexingPipeline:
                     "owner_qname": content.owner_qname,
                 },
                 embedding_vector=vector_by_content_id[content.id].embedding if content.id in vector_by_content_id else None,
-                embedding_text=content.text_for_embedding,  # Full text, no truncation
+                embedding_text=content.text_for_embedding[:20000] if content.text_for_embedding else None,
             )
             node_batch.append(content_node)
 
@@ -1431,15 +1476,6 @@ class IndexingPipeline:
             if edge.edge_type not in excluded_edge_types
         ]
         
-        # Bulk insert edges in batches
-        async with DbContext.get_session_async() as session:
-            for i in tqdm(range(0, len(edge_batch), batch_size), desc="Persisting edges", unit="batch"):
-                batch = edge_batch[i:i + batch_size]
-                session.add_all(batch)
-                await session.commit()
-        
-        logger.debug(f"Persisted {len(edge_batch)} edges (filtered from {len(builder.edges)} total)")
-            
         # Prepare all issues for bulk insert
         issue_batch = [
             IndexingTaskIssue(
@@ -1447,23 +1483,34 @@ class IndexingPipeline:
                 file_id=None,
                 issue_type=issue.category.value if hasattr(issue, 'category') else "UNKNOWN",
                 severity=issue.severity.value if hasattr(issue, 'severity') else IssueSeverity.LOW.value,
-                message=issue.message,
-                file_path=issue.file if hasattr(issue, 'file') else None,
+                message=issue.message[:2000] if issue.message else None,
+                file_path=(issue.file[:2000] if issue.file else None) if hasattr(issue, 'file') else None,
                 line_number=issue.span.start_line if issue.span else None,
                 code_snippet=(issue.metadata.get("code_snippet") or "")[:5000] if issue.metadata else None,
             )
             for issue in builder.issues
         ]
-        
-        # Bulk insert issues in batches
-        if issue_batch:
+
+        # Edges and issues are independent — persist in parallel
+        async def persist_edges():
+            async with DbContext.get_session_async() as session:
+                for i in tqdm(range(0, len(edge_batch), batch_size), desc="Persisting edges", unit="batch"):
+                    batch = edge_batch[i:i + batch_size]
+                    session.add_all(batch)
+                    await session.commit()
+            logger.debug(f"Persisted {len(edge_batch)} edges (filtered from {len(builder.edges)} total)")
+
+        async def persist_issues():
+            if not issue_batch:
+                return
             async with DbContext.get_session_async() as session:
                 for i in tqdm(range(0, len(issue_batch), batch_size), desc="Persisting issues", unit="batch"):
                     batch = issue_batch[i:i + batch_size]
                     session.add_all(batch)
                     await session.commit()
-        
-        logger.debug(f"Persisted {len(builder.issues)} issues")
+            logger.debug(f"Persisted {len(builder.issues)} issues")
+
+        await asyncio.gather(persist_edges(), persist_issues())
 
     async def _update_file_status(
         self,
@@ -1570,73 +1617,141 @@ class IndexingPipeline:
             f"{qdrant_deleted} Qdrant vectors"
         )
 
+    async def _get_changed_file_paths(self) -> List[str]:
+        """Get file paths that were changed/deleted/new/renamed in this incremental task."""
+        from sqlmodel import select
+
+        async with DbContext.get_session_async() as session:
+            query = select(IndexingTaskFile.file_path).where(
+                IndexingTaskFile.task_id == self.task_id,
+                IndexingTaskFile.change_status.in_([
+                    FileChangeStatus.MODIFIED.value,
+                    FileChangeStatus.NEW.value,
+                    FileChangeStatus.DELETED.value,
+                    FileChangeStatus.RENAMED.value,
+                ]),
+            )
+            result = await session.exec(query)
+            return list(result.all())
+
+    async def _get_renamed_old_paths(self) -> List[str]:
+        """Get the OLD file paths for renamed files (these need deletion from previous task)."""
+        from sqlmodel import select
+
+        async with DbContext.get_session_async() as session:
+            # Renamed files have their NEW path stored in file_path.
+            # The old path is in the previous task's file records.
+            # We can find them by looking at files with RENAMED status
+            # and checking which paths from the previous task are missing.
+            query = select(IndexingTaskFile).where(
+                IndexingTaskFile.task_id == self.task_id,
+                IndexingTaskFile.change_status == FileChangeStatus.RENAMED.value,
+            )
+            result = await session.exec(query)
+            renamed_files = list(result.all())
+
+            if not renamed_files:
+                return []
+
+            # The renamed file's properties should tell us the old path
+            old_paths = []
+            for f in renamed_files:
+                if f.properties and f.properties.get("old_path"):
+                    old_paths.append(f.properties["old_path"])
+            return old_paths
+
     async def _clear_old_data_incremental(self, task: IndexingTask) -> None:
         """
-        Incremental clear — only crash-recovery for the current task.
+        Phase 3 incremental clear — re-tag unchanged nodes in-place,
+        delete only changed files' nodes.
 
-        Does NOT touch the previous task's Neo4j/Qdrant data. The previous
-        task's external data is preserved until the current task completes
-        successfully, at which point _cleanup_previous_task_data() removes it.
-
-        This ensures that if the current task fails mid-sync, the previous
-        task's data remains intact for the next retry attempt.
+        Flow:
+        1. Crash-recovery: clear any stale data for current task_id (from prior failed attempt)
+        2. Delete changed/deleted files' nodes from previous task in Neo4j
+        3. Re-tag unchanged nodes from previous task_id → current task_id in-place
+        4. Same for Qdrant: migrate unchanged points, skip changed files
         """
+        previous_task_id = task.previous_task_id
+
+        # Step 1: Crash-recovery — clear stale data for current task_id
+        # (must happen BEFORE re-tag, since re-tag sets nodes to current task_id)
         logger.info(f"Incremental clear: crash-recovery for task {self.task_id}")
-
-        neo4j_deleted = await self.neo4j_sync.clear_task_data(self.task_id)
-        qdrant_deleted = await self.qdrant_sync.clear_task_data(self.task_id)
-
-        if neo4j_deleted or qdrant_deleted:
+        neo4j_stale = await self.neo4j_sync.clear_task_data(self.task_id)
+        qdrant_stale = await self.qdrant_sync.clear_task_data(self.task_id)
+        if neo4j_stale or qdrant_stale:
             logger.info(
-                f"Cleared stale data for task {self.task_id}: "
-                f"{neo4j_deleted} Neo4j nodes, {qdrant_deleted} Qdrant vectors"
+                f"Cleared stale crash-recovery data: "
+                f"{neo4j_stale} Neo4j nodes, {qdrant_stale} Qdrant vectors"
             )
-    
-    async def _step_sync_neo4j(self) -> None:
-        """Step 7: Sync nodes and edges to Neo4j (isolated by task_id)."""
-        logger.info(f"Syncing to Neo4j for task {self.task_id}")
 
-        # Get task for repo metadata
-        task = await indexing_task_service.get_task(self.task_id)
-        
-        # Sync nodes in batches
-        nodes_synced = await self.neo4j_sync.sync_nodes(
-            task_id=self.task_id,
-            repo_namespace=task.repo_url,
-            batch_size=settings.neo4j_batch_size,
-        )
-        
-        # Sync edges in batches
-        edges_synced = await self.neo4j_sync.sync_edges(
-            task_id=self.task_id,
-            batch_size=settings.neo4j_batch_size,
-        )
-        
-        # Update stats
-        await indexing_task_service.update_task_status(
-            self.task_id,
-            IndexingTaskStatus.SYNC_NEO4J,
-            total_nodes=nodes_synced,
-            total_edges=edges_synced,
-        )
-        
-        logger.info(f"Synced {nodes_synced} nodes and {edges_synced} edges to Neo4j")
-    
-    async def _step_sync_qdrant(self) -> None:
-        """Step 8: Sync embeddings to Qdrant (isolated by task_id)."""
-        logger.info(f"Syncing to Qdrant for task {self.task_id}")
+        # Step 2: Get changed file paths
+        changed_file_paths = await self._get_changed_file_paths()
+        renamed_old_paths = await self._get_renamed_old_paths()
+        # Combine: for Neo4j deletion, we need both changed paths and old renamed paths
+        all_paths_to_delete = list(set(changed_file_paths + renamed_old_paths))
 
-        # Get task for repo metadata
-        task = await indexing_task_service.get_task(self.task_id)
-        
-        # Sync embeddings in batches
-        vectors_synced = await self.qdrant_sync.sync_embeddings(
-            task_id=self.task_id,
-            repo_namespace=task.repo_url,
-            batch_size=settings.qdrant_batch_size,
+        logger.info(
+            f"Incremental re-tag: {len(all_paths_to_delete)} changed/deleted file paths, "
+            f"previous_task={previous_task_id}"
         )
-        
-        logger.info(f"Synced {vectors_synced} vectors to Qdrant")
+
+        # Step 3: Neo4j — delete changed files' nodes from previous task
+        if all_paths_to_delete:
+            neo4j_deleted = await self.neo4j_sync.clear_task_files(
+                previous_task_id, all_paths_to_delete
+            )
+            logger.info(f"Deleted {neo4j_deleted} Neo4j nodes for changed files from previous task")
+
+        # Step 4: Neo4j — re-tag unchanged nodes to new task_id
+        neo4j_retagged = await self.neo4j_sync.retag_unchanged_nodes(
+            old_task_id=previous_task_id,
+            new_task_id=self.task_id,
+            changed_file_paths=all_paths_to_delete,
+        )
+        logger.info(f"Re-tagged {neo4j_retagged} unchanged Neo4j nodes to new task_id")
+
+        # Step 5: Qdrant — migrate unchanged points, skip changed files
+        qdrant_migrated = await self.qdrant_sync.retag_unchanged_points(
+            old_task_id=previous_task_id,
+            new_task_id=self.task_id,
+            changed_file_paths=all_paths_to_delete,
+        )
+        logger.info(f"Migrated {qdrant_migrated} unchanged Qdrant points to new collection")
+    
+    async def _step_sync_all(self) -> None:
+        """Step 7: Sync to Neo4j and Qdrant in parallel."""
+        task = await indexing_task_service.get_task(self.task_id)
+        logger.info(f"Syncing to Neo4j and Qdrant in parallel for task {self.task_id}")
+
+        async def sync_neo4j():
+            logger.info(f"Syncing to Neo4j for task {self.task_id}")
+            nodes_synced = await self.neo4j_sync.sync_nodes(
+                task_id=self.task_id,
+                repo_namespace=task.repo_url,
+                batch_size=settings.neo4j_batch_size,
+            )
+            edges_synced = await self.neo4j_sync.sync_edges(
+                task_id=self.task_id,
+                batch_size=settings.neo4j_batch_size,
+            )
+            await indexing_task_service.update_task_status(
+                self.task_id,
+                IndexingTaskStatus.SYNC_NEO4J,
+                total_nodes=nodes_synced,
+                total_edges=edges_synced,
+            )
+            logger.info(f"Synced {nodes_synced} nodes and {edges_synced} edges to Neo4j")
+
+        async def sync_qdrant():
+            logger.info(f"Syncing to Qdrant for task {self.task_id}")
+            vectors_synced = await self.qdrant_sync.sync_embeddings(
+                task_id=self.task_id,
+                repo_namespace=task.repo_url,
+                batch_size=settings.qdrant_batch_size,
+            )
+            logger.info(f"Synced {vectors_synced} vectors to Qdrant")
+
+        await asyncio.gather(sync_neo4j(), sync_qdrant())
 
         # Post-sync graph integrity validation (for incremental runs)
         if task.is_incremental:
@@ -1663,6 +1778,7 @@ class IndexingPipeline:
 
         # Add embedding cache stats if available
         from ..embedding.cached_embedder import CachedEmbedder
+        from ..core.service_registry import ServiceRegistry
         embedder = ServiceRegistry.get_embedder()
         if isinstance(embedder, CachedEmbedder):
             cache_stats = embedder.get_stats()
@@ -1697,19 +1813,57 @@ class IndexingPipeline:
             IndexingTaskStatus.CLEANUP,
             clone_path=None,
         )
+
+    async def _ensure_clone_cleaned_up(self) -> None:
+        """
+        Safety-net clone cleanup — runs in finally block after pipeline completes or fails.
+        If the CLEANUP step already ran, this is a no-op (clone_path already cleared).
+        If the pipeline failed before CLEANUP, this removes the clone directory.
+        """
+        try:
+            task = await indexing_task_service.get_task(self.task_id)
+            if task and task.clone_path:
+                clone_path = Path(task.clone_path)
+                if clone_path.exists():
+                    shutil.rmtree(clone_path)
+                    logger.info(f"Safety-net cleanup: removed clone directory {clone_path}")
+        except Exception as e:
+            logger.debug(f"Safety-net clone cleanup failed (non-fatal): {e}")
     
     async def _update_final_stats(self) -> None:
         """Update final statistics after completion."""
         stats = await indexing_task_service.get_task_stats(self.task_id)
-        
+
+        # Collect embedding cache stats for all runs (not just incremental)
+        from ..embedding.cached_embedder import CachedEmbedder
+        from ..core.service_registry import ServiceRegistry
+        embedder = ServiceRegistry.get_embedder()
+        cache_stats = {}
+        if isinstance(embedder, CachedEmbedder):
+            raw_stats = embedder.get_stats()
+            cache_stats = {
+                "embedding_cache_hits": raw_stats.get("hits", 0),
+                "embedding_cache_misses": raw_stats.get("misses", 0),
+            }
+
+        # Merge cache stats with existing incremental_metrics
+        task = await indexing_task_service.get_task(self.task_id)
+        metrics = dict(task.incremental_metrics) if task.incremental_metrics else {}
+        metrics.update(cache_stats)
+
+        update_kwargs = {"incremental_metrics": metrics}
         if stats:
-            await indexing_task_service.update_task_status(
-                self.task_id,
-                IndexingTaskStatus.COMPLETED,
-                total_nodes=stats["total_nodes"],
-                total_edges=stats["total_edges"],
-                total_issues=stats["total_issues"],
-            )
+            update_kwargs.update({
+                "total_nodes": stats["total_nodes"],
+                "total_edges": stats["total_edges"],
+                "total_issues": stats["total_issues"],
+            })
+
+        await indexing_task_service.update_task_status(
+            self.task_id,
+            IndexingTaskStatus.COMPLETED,
+            **update_kwargs,
+        )
     
     async def _cleanup_previous_task_data(self) -> None:
         """
@@ -1736,19 +1890,26 @@ class IndexingPipeline:
 
         previous_task_id = task.previous_task_id
 
+        # Neo4j/Qdrant: re-tag already moved unchanged nodes to current task_id,
+        # and changed nodes were deleted. Safety-net cleanup for any leftovers.
         try:
             neo4j_deleted = await self.neo4j_sync.clear_task_data(previous_task_id)
             qdrant_deleted = await self.qdrant_sync.clear_task_data(previous_task_id)
-            logger.info(
-                f"Cleaned up previous task {previous_task_id}: "
-                f"{neo4j_deleted} Neo4j nodes, {qdrant_deleted} Qdrant vectors"
-            )
+            if neo4j_deleted or qdrant_deleted:
+                logger.warning(
+                    f"Safety-net cleanup found leftover data for previous task {previous_task_id}: "
+                    f"{neo4j_deleted} Neo4j nodes, {qdrant_deleted} Qdrant vectors. "
+                    f"This may indicate a bug in the re-tag step."
+                )
+            else:
+                logger.info(f"No leftover Neo4j/Qdrant data for previous task {previous_task_id} (expected)")
         except Exception as e:
             logger.warning(
                 f"Failed to clean up previous task {previous_task_id} external data: {e}. "
                 f"Orphaned data is inert and will not affect queries."
             )
 
+        # Postgres: always clean up previous task's heavy data
         try:
             async with DbContext.get_session_async() as session:
                 await session.exec(

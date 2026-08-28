@@ -1,5 +1,9 @@
-name: taazaa-ai-indexer-infra
+name: taazaa-ai-indexer
 services:
+  # ============================================================
+  # Infrastructure
+  # ============================================================
+
   # PostgreSQL with pgvector for task management and intermediate storage
   pg:
     image: pgvector/pgvector:pg17
@@ -48,3 +52,50 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+
+  # ============================================================
+  # Application — Plan A (1 API + 1 Worker)
+  # Same image, different entrypoints.
+  # ============================================================
+
+  # API container — HTTP only, no worker, no embedder
+  api:
+    build: .
+    command: uvicorn src.app:app --host 0.0.0.0 --port 8080 --workers 2
+    environment:
+      APP_PROFILE: api.local
+    ports:
+      - "8080:8080"
+    depends_on:
+      pg:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+
+  # Worker container — pipeline processing only, no HTTP server
+  worker:
+    build: .
+    command: python worker_main.py
+    environment:
+      APP_PROFILE: worker.local
+    ports:
+      - "8082:8082"   # Health check only
+    depends_on:
+      pg:
+        condition: service_healthy
+      neo4j:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8082/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s   # Model loading takes time
+    restart: unless-stopped
+    stop_grace_period: 10m   # Allow in-flight tasks to finish

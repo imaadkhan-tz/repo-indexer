@@ -78,7 +78,7 @@ class GitOperations:
         cmd.extend([clone_url, str(clone_path)])
         
         # Run clone in executor to avoid blocking
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         try:
             await loop.run_in_executor(
                 None,
@@ -148,7 +148,7 @@ class GitOperations:
     async def get_commit_hash(self, repo_path: Path) -> Optional[str]:
         """Get the HEAD commit hash of a cloned repository."""
         try:
-            loop = asyncio.get_event_loop()
+            loop = asyncio.get_running_loop()
             result = await loop.run_in_executor(
                 None,
                 lambda: subprocess.run(
@@ -174,7 +174,7 @@ class GitOperations:
             clone_path: Path to the cloned repository
         """
         if clone_path.exists():
-            loop = asyncio.get_event_loop()
+            loop = asyncio.get_running_loop()
             await loop.run_in_executor(
                 None,
                 lambda: shutil.rmtree(clone_path, ignore_errors=True)

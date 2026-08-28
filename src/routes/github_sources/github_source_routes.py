@@ -114,7 +114,7 @@ async def discover_sources(
         raise HTTPException(status_code=500, detail=f"GitHub API error: {e.message}")
     except Exception as e:
         logger.exception(f"Error discovering sources: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to discover sources: {str(e)}")
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")
 
 
 @router.get(
@@ -170,7 +170,7 @@ async def list_sources(
         raise
     except Exception as e:
         logger.exception(f"Error listing sources for user {user_id}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to list sources: {str(e)}")
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")
 
 
 @router.post(
@@ -231,7 +231,7 @@ async def add_source(
         raise
     except Exception as e:
         logger.exception(f"Error adding source: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to add source: {str(e)}")
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")
 
 
 @router.get(
@@ -269,7 +269,7 @@ async def get_source(
         raise
     except Exception as e:
         logger.exception(f"Error getting source {source_id}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to get source: {str(e)}")
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")
 
 
 @router.put(
@@ -312,7 +312,7 @@ async def update_source(
         raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
         logger.exception(f"Error updating source {source_id}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to update source: {str(e)}")
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")
 
 
 @router.delete(
@@ -353,7 +353,7 @@ async def delete_source(
         raise
     except Exception as e:
         logger.exception(f"Error deleting source {source_id}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to delete source: {str(e)}")
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")
 
 
 @router.post(
@@ -415,7 +415,7 @@ async def sync_repositories(
         raise
     except Exception as e:
         logger.exception(f"Error syncing repositories for source {source_id}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to sync repositories: {str(e)}")
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")
 
 
 @router.get(
@@ -501,4 +501,4 @@ async def list_source_repositories(
         raise
     except Exception as e:
         logger.exception(f"Error listing repositories for source {source_id}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to list repositories: {str(e)}")
+        raise HTTPException(status_code=500, detail="An unexpected error occurred. Please try again or contact support.")

@@ -6,7 +6,7 @@ from typing import Any
 from fastapi import FastAPI, Request, status
 from fastapi.responses import ORJSONResponse
 from pydantic import ValidationError
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError, TimeoutError as SATimeoutError
 
 logger = logging.getLogger(__name__)
 
@@ -159,10 +159,50 @@ async def integrity_error_handler(
     )
 
 
+async def pool_timeout_handler(
+    request: Request, exc: SATimeoutError
+) -> ORJSONResponse:
+    """Handle database connection pool timeouts (all connections in use)."""
+    logger.warning(
+        "DB pool exhausted: %s | Path: %s",
+        str(exc),
+        request.url.path,
+    )
+    return ORJSONResponse(
+        status_code=503,
+        content={
+            "success": False,
+            "error": {
+                "type": "ServiceUnavailable",
+                "message": "Service temporarily unavailable, try again shortly",
+            },
+        },
+        headers={"Retry-After": "5"},
+    )
+
+
 async def sqlalchemy_error_handler(
     request: Request, exc: SQLAlchemyError
 ) -> ORJSONResponse:
     """Handle SQLAlchemy database errors."""
+    if "too many clients" in str(exc).lower():
+        logger.warning(
+            "Postgres connection limit exceeded: %s | Path: %s",
+            str(exc),
+            request.url.path,
+        )
+        return ORJSONResponse(
+            status_code=503,
+            content={
+                "success": False,
+                "error": {
+                    "type": "ServiceUnavailable",
+                    "message": "Service temporarily unavailable, try again shortly",
+                },
+            },
+            headers={"Retry-After": "5"},
+        )
+
     logger.error(
         "SQLAlchemyError: %s | Path: %s",
         str(exc),
@@ -197,6 +237,7 @@ def register_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(IndexingServiceError, indexing_service_error_handler)
     app.add_exception_handler(ValidationError, validation_error_handler)
     app.add_exception_handler(IntegrityError, integrity_error_handler)
+    app.add_exception_handler(SATimeoutError, pool_timeout_handler)
     app.add_exception_handler(SQLAlchemyError, sqlalchemy_error_handler)
     app.add_exception_handler(Exception, generic_exception_handler)
 

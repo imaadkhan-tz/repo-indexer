@@ -110,7 +110,7 @@ class CodeAnalyzer:
         files = []
         language_counts = {}
 
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
 
         def scan_files():
             # Load tsconfig for include/exclude filtering of JS/TS files
@@ -137,9 +137,12 @@ class CodeAnalyzer:
                             stat = file_path.stat()
                             relative_path = str(file_path.relative_to(repo_path))
 
-                            # Calculate file hash
-                            content = file_path.read_bytes()
-                            file_hash = hashlib.sha256(content).hexdigest()
+                            # Calculate file hash with streaming to avoid OOM on large files
+                            h = hashlib.sha256()
+                            with open(file_path, "rb") as fh:
+                                while chunk := fh.read(65536):
+                                    h.update(chunk)
+                            file_hash = h.hexdigest()
 
                             files.append({
                                 "path": relative_path,
@@ -609,6 +612,7 @@ class CodeAnalyzer:
             from ..utils.settings import settings
             max_workers = min(settings.thread_pool_max_workers, len(files))
             results = []
+            failed_count = 0
 
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
                 futures = {executor.submit(analyze_single_file, f): f for f in files}
@@ -622,11 +626,19 @@ class CodeAnalyzer:
                     result = future.result()
                     if result:
                         results.append(result)
+                    else:
+                        failed_count += 1
+
+            if failed_count:
+                logger.warning(
+                    f"Pass {pass_number} ({language}): {failed_count}/{len(files)} files failed analysis "
+                    f"({len(files) - failed_count} succeeded)"
+                )
 
             return results
 
         # Run in executor to avoid blocking the event loop
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         results = await loop.run_in_executor(None, run_parallel_analysis)
 
         # Add all results to graph builder (back in async context)

@@ -82,7 +82,7 @@ class Embedder:
             self.model = SentenceTransformer(
                 resolved,
                 device=device,
-                trust_remote_code=True
+                trust_remote_code=False
             )
         except Exception as e:
             logger.error(f"Failed to load model {resolved}: {e}")

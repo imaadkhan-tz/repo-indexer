@@ -34,9 +34,11 @@ class CachedEmbedder:
     """
 
     def __init__(self, embedder: Embedder):
+        import threading
         self.embedder = embedder
         self.model_name = embedder.model_name
         self._stats: Dict[str, int] = {"hits": 0, "misses": 0}
+        self._stats_lock = threading.Lock()
 
         # Capture the running event loop at construction time (during async app
         # startup) so that worker-thread cache calls can be submitted back to
@@ -68,11 +70,13 @@ class CachedEmbedder:
         # Try cache (sync)
         cached = self._get_cached_sync(content_hash)
         if cached is not None:
-            self._stats["hits"] += 1
+            with self._stats_lock:
+                self._stats["hits"] += 1
             return np.array(cached, dtype=np.float32)
 
         # Cache miss — compute embedding
-        self._stats["misses"] += 1
+        with self._stats_lock:
+            self._stats["misses"] += 1
         vec = self.embedder.embed(text)
         if vec is None:
             return None
@@ -150,6 +154,124 @@ class CachedEmbedder:
                 asyncio.run(_store())
             except Exception:
                 pass
+
+    async def embed_batch_cached(self, texts: List[str]) -> List[Optional[np.ndarray]]:
+        """
+        Batch embed with cache support.
+
+        1. Hash all texts
+        2. Single bulk SELECT for cached embeddings
+        3. Compute missing embeddings via model.embed_batch()
+        4. Single bulk INSERT for new cache entries
+        5. Return all embeddings in order
+
+        This replaces thousands of individual embed() calls with 2 DB queries.
+        Not yet integrated into the parsing pipeline (requires decoupling
+        embedding from AST traversal). Available for future use.
+        """
+        if not texts:
+            return []
+
+        # Step 1: Hash all texts
+        hashes = []
+        for text in texts:
+            if text and text.strip():
+                hashes.append(hashlib.sha256(text.encode()).hexdigest())
+            else:
+                hashes.append(None)
+
+        # Step 2: Bulk cache lookup
+        non_null_hashes = [h for h in hashes if h is not None]
+        cached_map = await self._bulk_get_cached(non_null_hashes)
+
+        # Step 3: Identify misses and compute
+        miss_indices = []
+        miss_texts = []
+        for i, (text, h) in enumerate(zip(texts, hashes)):
+            if h is None:
+                continue
+            if h not in cached_map:
+                miss_indices.append(i)
+                miss_texts.append(text)
+
+        with self._stats_lock:
+            self._stats["hits"] += len(cached_map)
+            self._stats["misses"] += len(miss_texts)
+
+        # Compute embeddings for misses
+        new_embeddings: Dict[str, np.ndarray] = {}
+        if miss_texts:
+            vecs = self.embedder.embed_batch(miss_texts)
+            if vecs is not None:
+                store_entries = []
+                for idx, vec in zip(miss_indices, vecs):
+                    h = hashes[idx]
+                    new_embeddings[h] = vec
+                    store_entries.append((h, vec.tolist(), len(vec)))
+
+                # Step 4: Bulk store new cache entries
+                await self._bulk_store_cached(store_entries)
+
+        # Step 5: Assemble results in original order
+        results: List[Optional[np.ndarray]] = []
+        for i, (text, h) in enumerate(zip(texts, hashes)):
+            if h is None:
+                results.append(None)
+            elif h in cached_map:
+                results.append(np.array(cached_map[h], dtype=np.float32))
+            elif h in new_embeddings:
+                results.append(new_embeddings[h])
+            else:
+                results.append(None)
+
+        return results
+
+    async def _bulk_get_cached(self, content_hashes: List[str]) -> Dict[str, List[float]]:
+        """Bulk cache lookup — single SELECT ... WHERE content_hash IN (...)."""
+        if not content_hashes:
+            return {}
+
+        async with DbContext.get_session_async() as session:
+            query = select(EmbeddingCacheEntry).where(
+                EmbeddingCacheEntry.content_hash.in_(content_hashes),
+                EmbeddingCacheEntry.model_name == self.model_name,
+            )
+            result = await session.exec(query)
+            entries = list(result.all())
+
+            # Update hit counts in bulk
+            for entry in entries:
+                entry.hit_count += 1
+                entry.last_accessed_at = _utcnow()
+                session.add(entry)
+            await session.commit()
+
+            return {entry.content_hash: entry.embedding for entry in entries}
+
+    async def _bulk_store_cached(self, entries: List[tuple]) -> None:
+        """Bulk store cache entries — single INSERT."""
+        if not entries:
+            return
+
+        async with DbContext.get_session_async() as session:
+            for content_hash, embedding, dim in entries:
+                entry = EmbeddingCacheEntry(
+                    content_hash=content_hash,
+                    model_name=self.model_name,
+                    dim=dim,
+                    embedding=embedding,
+                    hit_count=0,
+                    last_accessed_at=_utcnow(),
+                )
+                session.add(entry)
+            try:
+                await session.commit()
+            except IntegrityError:
+                # Some entries may already exist (race with another task)
+                await session.rollback()
+                # Fall back to individual inserts for conflict handling
+                for content_hash, embedding, dim in entries:
+                    self._store_cached_sync(content_hash, embedding, dim)
 
     def get_stats(self) -> Dict[str, int]:
         return dict(self._stats)

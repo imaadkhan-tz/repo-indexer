@@ -26,7 +26,7 @@ class RequestLoggerMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
 
         # Generate request ID
-        request_id = str(uuid.uuid4())[:8]
+        request_id = uuid.uuid4().hex[:16]
         
         # Log request
         logger.info(

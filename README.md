@@ -1,8 +1,9 @@
 > **Archived — not maintained.**
 > Part of an internal AI code-intelligence platform built at Taazaa between
 > December 2025 and March 2026. The project was discontinued internally and is
-> published here with permission. The code is unchanged apart from removing
-> environment files from history.
+> published here with permission. The code is unchanged apart from removing environment
+> files and a bundled model from history; only the repository names and README
+> titles differ from the originals.
 
 **The system:** repositories are parsed into a graph and a vector store, an MCP
 server exposes that index to agents as tools, and a LangGraph agent answers
@@ -28,7 +29,7 @@ questions across the codebase.
 
 ---
 
-# Taazaa AI - Code Indexer Service
+# repo-indexer
 
 A service to index code repositories into a graph (Neo4j) and a vector store (Qdrant), extract code symbols and relationships, and surface them for analysis and retrieval.
 

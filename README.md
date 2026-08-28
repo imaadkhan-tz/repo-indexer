@@ -19,6 +19,15 @@ questions across the codebase.
 
 ---
 
+> **Note on the embedding model.** The original internal repository committed a
+> copy of `all-MiniLM-L6-v2` under `models/` so containers could start without
+> network access. That 87 MB blob has been removed here. `Embedder._resolve_model_path`
+> already falls back to the HuggingFace model name when no bundled copy is present,
+> so the service downloads the model on first run instead. To restore the offline
+> behaviour, place the model at `models/all-MiniLM-L6-v2/`.
+
+---
+
 # Taazaa AI - Code Indexer Service
 
 A service to index code repositories into a graph (Neo4j) and a vector store (Qdrant), extract code symbols and relationships, and surface them for analysis and retrieval.

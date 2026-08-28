@@ -218,3 +218,4 @@ neo4j_logs
 .env.*
 !.env.example
 !.env.*.example
+models/

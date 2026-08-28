@@ -1,5 +1,5 @@
 """
-Main entry point for Taazaa AI Indexer Service.
+Main entry point for repo-indexer.
 """
 import cowsay
 import uvicorn
@@ -7,7 +7,7 @@ import uvicorn
 from src import settings
 
 if __name__ == "__main__":
-    cowsay.tux("Starting Taazaa AI Indexer SVC...")
+    cowsay.tux("Starting repo-indexer...")
 
     uvicorn.run(
         "src.app:app",

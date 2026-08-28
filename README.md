@@ -92,8 +92,8 @@ uvicorn src.app:app --host 0.0.0.0 --port 8080 --workers 1
 Build and run the container:
 
 ```bash
-docker build -t taazaa-ai-indexer .
-docker run -p 8080:8080 --env-file .env.local taazaa-ai-indexer
+docker build -t repo-indexer .
+docker run -p 8080:8080 --env-file .env.local repo-indexer
 ```
 
 ---

@@ -1,5 +1,5 @@
 """
-Taazaa AI Indexer Service - Source Package.
+repo-indexer - source package.
 """
 from .utils.settings import settings
 

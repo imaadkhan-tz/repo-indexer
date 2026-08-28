@@ -1961,7 +1961,7 @@ wheels = [
 ]
 
 [[package]]
-name = "taazaa-ai-indexer-svc"
+name = "repo-indexer"
 version = "0.3.0"
 source = { virtual = "." }
 dependencies = [

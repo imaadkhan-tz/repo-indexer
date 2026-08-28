@@ -1,7 +1,7 @@
 [project]
-name = "taazaa-ai-indexer-svc"
+name = "repo-indexer"
 version = "0.3.0"
-description = "Code Repository Indexing Service for Taazaa AI Platform"
+description = "Code repository indexing service"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [

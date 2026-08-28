@@ -1,5 +1,5 @@
 """
-HTTP client for TZ-AI-Agent-SVC integration.
+HTTP client for repo-agent integration.
 """
 import logging
 import asyncio

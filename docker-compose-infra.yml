@@ -1,4 +1,4 @@
-name: taazaa-ai-indexer
+name: repo-indexer
 services:
   # ============================================================
   # Infrastructure
@@ -10,7 +10,7 @@ services:
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: root
-      POSTGRES_DB: taazaa_indexer
+      POSTGRES_DB: repo_indexer
     ports:
       - "5441:5432"
     volumes:

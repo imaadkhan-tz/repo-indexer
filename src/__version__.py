@@ -1,4 +1,4 @@
-"""Version information for TZ-AI-Indexer-SVC."""
+"""Version information for repo-indexer."""
 
 __version__ = "0.3.0"
 __version_info__ = (0, 3, 0)
